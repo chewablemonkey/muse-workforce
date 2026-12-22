@@ -1,0 +1,9 @@
+# Runtime data — the app ships empty; none of this belongs in the repo
+app/data/
+app/outbox/
+app/employees/
+app/bridge/
+app/backups/
+*.db
+*.db-journal
+node_modules/
