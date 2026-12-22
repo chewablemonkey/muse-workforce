@@ -1,0 +1,24 @@
+# Example systemd unit for Muse Workforce.
+# Adjust the user, the install path and the Node path to your own server,
+# then: sudo cp workforce-app.service /etc/systemd/system/ && sudo systemctl enable --now workforce-app
+[Unit]
+Description=Muse Workforce — AI workforce manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=workforce
+WorkingDirectory=/opt/workforce-app
+ExecStart=/usr/bin/node /opt/workforce-app/server.js
+Environment=PORT=8791
+Environment=HOST=127.0.0.1
+# AUTH_MODE=dev is local-only sign-in for trying the app out.
+# For a shared sign-in setup use AUTH_MODE=sso and point CMD_SESSIONS_DB at
+# the sessions database of the app that owns sign-in on your server.
+Environment=AUTH_MODE=dev
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

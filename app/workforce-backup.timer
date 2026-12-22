@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly Muse Workforce backup at 03:30
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+Unit=workforce-backup.service
+
+[Install]
+WantedBy=timers.target

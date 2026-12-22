@@ -1,0 +1,8 @@
+# Example systemd unit: nightly Muse Workforce backup (see backup.sh).
+[Unit]
+Description=Muse Workforce nightly backup (DB + employee files)
+
+[Service]
+Type=oneshot
+User=workforce
+ExecStart=/bin/bash /opt/workforce-app/backup.sh
