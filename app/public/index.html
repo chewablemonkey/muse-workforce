@@ -985,7 +985,7 @@
       <div class="meta" id="chat-mode" style="margin-bottom:8px"></div>
       <div id="msg-thread" style="margin-bottom:10px"></div>
       <textarea id="msg-body" rows="3" placeholder="Write to this employee…"></textarea>
-      <div class="composer-row"><button class="btn small" id="chat-catchup">Ask Terry to catch up on this chat</button>
+      <div class="composer-row"><button class="btn small" id="chat-catchup">Ask your chief to catch up on this chat</button>
       <button class="btn primary" id="msg-send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>Send</button></div>
     </div>
   </section>
@@ -1074,8 +1074,8 @@
     <label class="f">Department</label>
     <select id="ne-dept"></select>
     <label class="f">Runs on</label>
-    <select id="ne-backend"><option value="external">External / other</option><option value="openclaw">OpenClaw</option><option value="hermes">Hermes</option><option value="openbot">OpenBot</option><option value="terry">Muse (via Terry)</option><option value="pally">Pally</option></select>
-    <div class="help">The backend is how work actually reaches them. Terry routes anything the backend cannot take directly.</div>
+    <select id="ne-backend"><option value="external">API / MCP agent</option><option value="gateway">OpenClaw gateway (HTTP)</option><option value="openclaw">OpenClaw (local CLI)</option><option value="hermes">Hermes</option><option value="openbot">OpenBot</option><option value="terry">Muse (via the chief)</option><option value="pally">Pally</option><option value="demo">Demo (fake replies)</option></select>
+    <div class="help">The backend is how work actually reaches them. API / MCP agents pick work up with their API key; gateway agents are called over your OpenClaw gateway's HTTP API; demo employees reply with canned lines so you can try the app before wiring anything real.</div>
     <label class="f" id="ne-ref-label">Backend reference</label>
     <input type="text" id="ne-ref" placeholder="e.g. main">
     <div style="display:flex;gap:10px">
@@ -1089,7 +1089,7 @@
     <select id="ne-tier"><option value="standard">Standard — works within standing rules</option><option value="restricted">Restricted — narrow remit, public or low-risk work only</option></select>
     <div class="help">Consequential actions always need your approval, whatever tier an employee is on.</div>
     <label class="f">Responsibilities</label>
-    <textarea id="ne-resp" rows="3" placeholder="What this employee does — Terry reads this line to pick the right one"></textarea>
+    <textarea id="ne-resp" rows="3" placeholder="What this employee does — Your chief reads this line to pick the right one"></textarea>
     <div class="modal-foot">
       <span class="charcount" id="ne-note" style="margin-right:auto"></span>
       <button class="cancel" data-close-modal>Cancel</button>
@@ -1104,13 +1104,27 @@
   <div class="modal-card">
     <button class="x" data-close-conn>✕</button>
     <h2 id="cn-heading">Add account</h2>
-    <div class="help">A connection is an account or service your employees run on. Adding a Muse account here registers it — its live session comes from the Android app (PoC), and this page says so plainly until then.</div>
+    <div class="help">A connection is an account or service your employees run on. Adding a Muse account here registers it — its live session comes from the Android app slot it is linked to, and this page says so plainly until then.</div>
     <label class="f">Type</label>
-    <select id="cn-type"><option value="muse">Muse account</option><option value="openclaw">OpenClaw</option><option value="hermes">Hermes</option><option value="openbot">OpenBot</option><option value="pally">Pally</option></select>
+    <select id="cn-type"><option value="muse">Muse account</option><option value="openclaw-gateway">OpenClaw gateway</option><option value="api-agent">API / MCP agent</option><option value="openclaw">OpenClaw (local CLI)</option><option value="hermes">Hermes</option><option value="openbot">OpenBot</option><option value="pally">Pally</option></select>
     <label class="f">Label</label>
     <input type="text" id="cn-label" placeholder="e.g. Second Muse account">
     <label class="f">Note (optional)</label>
     <textarea id="cn-note" rows="2" placeholder="Anything worth remembering about this account"></textarea>
+    <div id="cn-gw-wrap" style="display:none">
+    <label class="f">Gateway URL</label>
+    <input type="text" id="cn-gw-url" placeholder="e.g. http://192.168.1.20:18789">
+    <div class="help">The address of YOUR OpenClaw gateway's HTTP API — the same host and port the gateway serves on.</div>
+    <label class="f">Gateway token</label>
+    <input type="password" id="cn-gw-token" placeholder="Bearer token from your gateway config" autocomplete="off">
+    <div class="help">Stored on this server only, never shown again — leave blank when editing to keep the saved token.</div>
+    <label class="f">Default agent id (optional)</label>
+    <input type="text" id="cn-gw-agent" placeholder="e.g. main">
+    <div class="help">Used when an employee on this connection has no agent id of its own. Use Test after saving to list the agents on the gateway.</div>
+    </div>
+    <div id="cn-api-wrap" style="display:none">
+    <div class="help">Agents on this connection talk to the app themselves: they use this server's <b>/mcp</b> endpoint (MCP) or <b>/api/v1</b> (REST) with a per-employee API key. Issue the key from the employee's page after adding them.</div>
+    </div>
     <div id="cn-slot-wrap" style="display:none">
     <label class="f">Phone slot</label>
     <select id="cn-slot"></select>
@@ -1129,7 +1143,7 @@
   <div class="modal-card">
     <button class="x" data-close-grp>✕</button>
     <h2>New group</h2>
-    <div class="help">A group thread with just the agents you pick. @name calls a member in; no mention goes to Terry, who coordinates every group.</div>
+    <div class="help">A group thread with just the agents you pick. @name calls a member in; no mention goes to your chief, who coordinates every group.</div>
     <label class="f">Group name</label>
     <input type="text" id="grp-name" placeholder="e.g. Listing push">
     <label class="f">Members</label>
@@ -1143,6 +1157,87 @@
 </div>
 
 <div class="toasts" id="toasts" aria-live="polite"></div>
+
+<!-- FIRST-RUN SETUP WIZARD (public edition): shown instead of the app when
+     the database is empty. Steps: password -> chief -> first connection ->
+     test round trip -> dashboard. "Load demo data" is always available. -->
+<div class="modal" id="setup-wizard">
+  <div class="modal-card" style="max-width:520px">
+    <h2 style="margin-top:2px">Welcome to Workforce</h2>
+    <div class="help" id="wz-sub">A few steps and your team is running. Nothing here phones home — everything stays on this server.</div>
+
+    <div id="wz-step-password" style="display:none">
+      <label class="f">Admin password</label>
+      <input type="password" id="wz-password" autocomplete="new-password" placeholder="At least 8 characters">
+      <div class="help">This protects the app. You will sign in with it from your devices.</div>
+      <div class="modal-foot"><span class="charcount" id="wz-pw-msg" style="margin-right:auto"></span><button class="btn primary" id="wz-pw-go">Set password</button></div>
+    </div>
+
+    <div id="wz-step-chief" style="display:none">
+      <label class="f">Organisation name</label>
+      <input type="text" id="wz-org" placeholder="e.g. My team">
+      <label class="f">Your chief of staff</label>
+      <input type="text" id="wz-chief-name" placeholder="e.g. Alex">
+      <div class="help">Every team has one chief who coordinates the rest and brings you the results. Name yours whatever you like.</div>
+      <label class="f">Chief's title</label>
+      <input type="text" id="wz-chief-title" value="Chief of staff">
+      <label class="f">How the chief connects</label>
+      <select id="wz-chief-backend">
+        <option value="external">An agent I will connect by API key / MCP</option>
+        <option value="gateway">An agent on my OpenClaw gateway</option>
+        <option value="demo">Demo for now — decide later</option>
+      </select>
+      <div class="modal-foot"><span class="charcount" id="wz-chief-msg" style="margin-right:auto"></span><button class="btn primary" id="wz-chief-go">Create chief</button></div>
+    </div>
+
+    <div id="wz-step-conn" style="display:none">
+      <div class="help" id="wz-conn-intro">Now connect the chief so they can actually work.</div>
+      <div id="wz-conn-gateway" style="display:none">
+        <label class="f">OpenClaw gateway URL</label>
+        <input type="text" id="wz-gw-url" placeholder="e.g. http://192.168.1.20:18789">
+        <label class="f">Gateway token</label>
+        <input type="password" id="wz-gw-token" autocomplete="off" placeholder="Bearer token from your gateway config">
+        <div class="modal-foot"><span class="charcount" id="wz-gw-msg" style="margin-right:auto"></span><button class="btn" id="wz-gw-save">Save gateway</button><button class="btn primary" id="wz-gw-test" style="display:none">Test — list agents</button></div>
+        <div class="help" id="wz-gw-agents"></div>
+        <label class="f" id="wz-gw-agent-label" style="display:none">Chief's agent on this gateway</label>
+        <select id="wz-gw-agent" style="display:none"></select>
+        <div class="modal-foot" id="wz-gw-pick-foot" style="display:none"><button class="btn primary" id="wz-gw-pick">Use this agent</button></div>
+      </div>
+      <div id="wz-conn-api" style="display:none">
+        <div class="help">Your agent connects TO this app. Give it this MCP address and the API key below — the key is shown once, so copy it now.</div>
+        <label class="f">MCP address</label>
+        <input type="text" id="wz-mcp-url" readonly>
+        <label class="f">API key for your chief</label>
+        <input type="text" id="wz-api-key" readonly placeholder="Generating…">
+        <div class="help">Generic MCP client config: <span style="font-family:monospace" id="wz-mcp-config"></span></div>
+        <div class="modal-foot"><button class="btn primary" id="wz-api-go">Key copied — continue</button></div>
+      </div>
+      <div id="wz-conn-muse" style="display:none">
+        <div class="help">Muse accounts are added on the Connections page and linked to a phone slot; the sign-in itself lives in the Android app. You can do that any time — continue for now.</div>
+        <div class="modal-foot"><button class="btn primary" id="wz-muse-go">Continue</button></div>
+      </div>
+      <div id="wz-conn-demo" style="display:none">
+        <div class="help">Demo mode: your chief replies with canned lines for now. Connect a real agent later from their page (API access) or the Connections page.</div>
+        <div class="modal-foot"><button class="btn primary" id="wz-demo-go">Continue</button></div>
+      </div>
+    </div>
+
+    <div id="wz-step-test" style="display:none">
+      <div class="help">Last check: send your chief a first task and watch what happens. Demo and gateway chiefs answer here in the app; an API-key chief picks the task up when the agent next polls — that wait is normal, and the task will be waiting for it.</div>
+      <label class="f">Test task</label>
+      <input type="text" id="wz-test-title" value="Say hello and confirm you are connected">
+      <div class="modal-foot"><span class="charcount" id="wz-test-msg" style="margin-right:auto"></span><button class="btn primary" id="wz-test-go">Send test task</button></div>
+      <div class="help" id="wz-test-result"></div>
+      <div class="modal-foot"><button class="btn primary" id="wz-finish">Finish — open my Workforce</button></div>
+    </div>
+
+    <div style="border-top:1px solid var(--border);margin-top:16px;padding-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <button class="btn small" id="wz-load-demo">Load demo data instead</button>
+      <button class="btn small" id="wz-load-example">Load the example team</button>
+      <span class="help" style="margin:0">Three fake employees (or a full example team) so you can feel the app first. Real setup can replace them later.</span>
+    </div>
+  </div>
+</div>
 
 <script>
 const $ = (s) => document.querySelector(s);
@@ -1468,8 +1563,8 @@ async function openEmployee(id) {
     <button class="btn" id="d-backup">Back up now</button>
     <a class="btn" style="text-decoration:none" href="/api/employees/${e.id}/export">Export ZIP</a>
     <button class="textlink" id="d-edit">${ICON_PENCIL} Edit</button>`;
-  const chatModes = { openclaw: 'Direct line — replies come straight back, and they remember this conversation.', hermes: 'No live channel — Terry passes word to Hermes and brings replies back here.', openbot: 'Relayed by Terry to their OpenBot channel — replies land back here.', terry: 'Comes straight to Terry.', pally: 'Pally has no chat — Terry will pass it on, or set up a call if it needs one.' };
-  const cm = $('#chat-mode'); if (cm) cm.textContent = chatModes[e.backend] || 'Relayed by Terry.';
+  const chatModes = { openclaw: 'Direct line — replies come straight back, and they remember this conversation.', hermes: 'No live channel — your chief passes word to Hermes and brings replies back here.', openbot: 'Relayed by your chief to their OpenBot channel — replies land back here.', terry: 'Comes straight to your chief.', pally: 'Pally has no chat — your chief will pass it on, or set up a call if it needs one.' };
+  const cm = $('#chat-mode'); if (cm) cm.textContent = chatModes[e.backend] || 'Relayed by your chief.';
   $('#emp-detail').innerHTML = `<div class="card hero">
     <div class="hleft">${avatarHtml(e, true)}
       <div style="min-width:0">
@@ -1491,6 +1586,7 @@ async function openEmployee(id) {
       <div class="body" id="instr-body">${esc(e.instructions) || '<span style="color:var(--muted)">No standing instructions.</span>'}</div>
       <div class="actions"><button class="btn small" id="instr-edit">${ICON_PENCIL}Edit</button></div></div>
     <div id="sync-strip" style="display:contents"></div>
+    <div id="apikey-card" style="display:contents"></div>
     <div id="file-cards" style="display:contents"></div>`;
   $('#emp-wide').innerHTML = `
     <div class="card prof"><h3>Details</h3>
@@ -1537,6 +1633,7 @@ async function openEmployee(id) {
   }).catch(() => { const hb = $('#hero-backup'); if (hb) hb.textContent = '—'; });
   loadMemoryCard(id);
   loadSyncStrip(id);
+  loadApiKeys(id);
   loadFilesCard(id);
   $('#instr-edit').addEventListener('click', () => {
     const body = $('#instr-body');
@@ -1591,8 +1688,8 @@ $('#msg-send').addEventListener('click', async () => {
     const r = await api(`/api/employees/${currentEmp.id}/chat`, { method: 'POST', body: JSON.stringify({ body }) });
     $('#msg-body').value = '';
     if (r.mode === 'direct') toast(currentEmp.name + ' replied');
-    else if (r.mode === 'direct-failed') toast('Direct line failed — saved, Terry will relay it');
-    else toast('Sent — Terry will relay it and bring the reply back here');
+    else if (r.mode === 'direct-failed') toast('Direct line failed — saved for your chief to relay');
+    else toast('Sent — your chief will relay it and bring the reply back here');
   } catch (e) { toast(e.message); }
   btn.disabled = false; btn.innerHTML = ICON_SEND + 'Send';
   openEmployee(currentEmp.id);
@@ -1600,11 +1697,11 @@ $('#msg-send').addEventListener('click', async () => {
 $('#chat-catchup').addEventListener('click', async () => {
   if (!currentEmp) return;
   await api('/api/tasks', { method: 'POST', body: JSON.stringify({
-    employee_id: 'terry',
+    employee_id: window.WF_CHIEF_ID || 'terry',
     title: `Catch up on my chat with ${currentEmp.name}`,
     brief: `Read my direct chat with ${currentEmp.name} (@${currentEmp.id}) in the Workforce app, distil anything worth keeping into their memory records (source: chat catch-up), and mark the chat distilled. Report back what you added.`,
     priority: 'normal' }) });
-  toast('Terry will catch up on this chat');
+  toast('Your chief will catch up on this chat');
 });
 
 /* ---------- main chat + group threads (SW v21) ---------- */
@@ -1691,7 +1788,7 @@ function renderMcSwitch() {
   $('#mc-title').textContent = t ? t.name : 'Main chat';
   $('#mc-sub').textContent = t && t.is_main
     ? 'One room for the whole team — @name calls that agent in. Chats don\'t send, spend or delete; agents will offer a task for anything consequential.'
-    : 'A group thread — @name calls a member in; no mention goes to Terry. Chats don\'t send, spend or delete.';
+    : 'A group thread — @name calls a member in; no mention goes to your chief. Chats don\'t send, spend or delete.';
   $('#mc-actions').innerHTML = t && !t.is_main
     ? '<button class="textlink" id="mc-rename">Rename</button><button class="textlink" id="mc-del" style="color:var(--red-tx)">Delete group</button>' : '';
   const rn = $('#mc-rename');
@@ -1720,7 +1817,7 @@ async function loadMcMessages(keepScroll) {
 }
 function mcCaption(m) {
   if (m.employee_id === 'terry') return 'Chief of Staff';
-  return m.emp_backend === 'openclaw' ? 'direct line' : 'via Terry relay';
+  return m.emp_backend === 'openclaw' ? 'direct line' : 'via chief relay';
 }
 function parseMentionsClient(j) {
   if (!j) return { to: [], all: false };
@@ -1752,7 +1849,7 @@ const mcSeen = new Set(), mcRenderedThreads = new Set();
 function renderMcMessages() {
   const box = $('#mc-thread');
   if (!mcMessages.length) {
-    box.innerHTML = '<div class="empty">Nothing here yet. Write once — @name calls that agent in, @all calls everyone in this thread, and no mention goes to Terry.</div>';
+    box.innerHTML = '<div class="empty">Nothing here yet. Write once — @name calls that agent in, @all calls everyone in this thread, and no mention goes to your chief.</div>';
     mcRenderedThreads.add(mcThreadId);
     return;
   }
@@ -1809,7 +1906,7 @@ function mcAcRender(list) {
   const ac = $('#mc-ac');
   mcAcList = list;
   if (!list.length) { ac.classList.remove('open'); return; }
-  ac.innerHTML = list.map((e, i) => `<div class="mc-ac-row${i === mcAcIdx ? ' sel' : ''}" data-ac="${e.id}"><div class="avatar" style="background:${tintFor(e.id)}">${esc(e.avatar)}</div><div style="flex:1;min-width:0"><div style="font-weight:600;font-size:14px">${esc(e.name)}</div><div class="handle">@${esc(e.id)}</div></div><span class="mc-line">${e.id === 'all' ? 'everyone here' : e.backend === 'openclaw' ? 'direct' : 'via Terry'}</span></div>`).join('');
+  ac.innerHTML = list.map((e, i) => `<div class="mc-ac-row${i === mcAcIdx ? ' sel' : ''}" data-ac="${e.id}"><div class="avatar" style="background:${tintFor(e.id)}">${esc(e.avatar)}</div><div style="flex:1;min-width:0"><div style="font-weight:600;font-size:14px">${esc(e.name)}</div><div class="handle">@${esc(e.id)}</div></div><span class="mc-line">${e.id === 'all' ? 'everyone here' : e.backend === 'openclaw' ? 'direct' : 'via chief'}</span></div>`).join('');
   ac.classList.add('open');
   ac.querySelectorAll('[data-ac]').forEach((el) => el.addEventListener('mousedown', (ev) => { ev.preventDefault(); mcAcPick(el.dataset.ac); }));
 }
@@ -1858,7 +1955,7 @@ $('#mc-send').addEventListener('click', async () => {
     const r = await api('/api/threads/' + mcThreadId + '/messages', { method: 'POST', body: JSON.stringify({ body }) });
     mcBody.value = '';
     $('#mc-ac').classList.remove('open'); mcAcList = [];
-    const bits = (r.routed || []).map((x) => x.mode === 'direct' ? `${x.name} directly` : x.mode === 'failed' ? `${x.name} — direct line failed, noted in the thread` : `${x.name} via Terry relay`);
+    const bits = (r.routed || []).map((x) => x.mode === 'direct' ? `${x.name} directly` : x.mode === 'failed' ? `${x.name} — direct line failed, noted in the thread` : `${x.name} via chief relay`);
     $('#mc-route').textContent = bits.length ? 'Asked ' + bits.join(' · ') : '';
     await loadMcMessages();
     const box = $('#mc-thread'); box.scrollTop = box.scrollHeight;
@@ -1870,7 +1967,7 @@ async function openGroupModal() {
   if (!employees.length) { try { employees = (await api('/api/employees')).employees || []; } catch { /* list stays as-is */ } }
   $('#grp-members').innerHTML = employees.map((e) => `<label class="link-row" style="cursor:pointer"><input type="checkbox" class="grp-mem" value="${e.id}" ${e.id === 'terry' ? 'checked disabled' : ''} style="width:18px;height:18px;flex:none">
     <div class="avatar" style="background:${tintFor(e.id)};width:34px;height:34px;font-size:17px">${esc(e.avatar)}</div>
-    <div class="lr-main"><div class="lr-name">${esc(e.name)}${e.id === 'terry' ? ' <span class="chip">coordinator</span>' : ''}</div><div class="lr-sub">@${esc(e.id)}${e.id === 'terry' ? ' · always included — Terry coordinates every group' : ''}</div></div></label>`).join('');
+    <div class="lr-main"><div class="lr-name">${esc(e.name)}${e.id === (window.WF_CHIEF_ID || 'terry') ? ' <span class="chip">coordinator</span>' : ''}</div><div class="lr-sub">@${esc(e.id)}${e.id === (window.WF_CHIEF_ID || 'terry') ? ' · always included — your chief coordinates every group' : ''}</div></div></label>`).join('');
   $('#grp-name').value = '';
   $('#grp-note').textContent = '';
   $('#grp-modal').classList.add('open');
@@ -1920,6 +2017,37 @@ function syncPill(f) {
   if (!f) return '';
   const p = SYNC_PILLS[f.state] || ['neutral', f.state];
   return `<span class="pill ${p[0]}">${p[1]}</span>`;
+}
+/* API access card (public edition): per-employee keys for the REST API and
+   the MCP server. The raw key is shown exactly once, at generation. */
+async function loadApiKeys(id) {
+  const host = $('#apikey-card');
+  if (!host) return;
+  let d;
+  try { d = await api('/api/employees/' + id + '/api-keys'); } catch { host.innerHTML = ''; return; }
+  const keys = d.keys || [];
+  const origin = location.origin;
+  host.innerHTML = `<div class="card prof"><h3>API access</h3>
+    <div class="body" style="color:var(--muted)">This employee (or a script acting for them) can connect with an API key — MCP at <b>${esc(origin)}/mcp</b> or REST at <b>${esc(origin)}/api/v1</b>, sent as <b>Authorization: Bearer &lt;key&gt;</b>. Keys are stored hashed; a lost key is revoked and replaced, never recovered.</div>
+    ${keys.map((k) => `<div class="task-row"><span class="task-title">${esc(k.label)}${k.revoked ? ' (revoked)' : ''}</span><span class="task-when">created ${relTime(k.created_at)}${k.last_used_at ? ' · last used ' + relTime(k.last_used_at) : ' · never used'}</span>${k.revoked ? '' : `<button class="btn small danger" data-key-revoke="${k.id}">Revoke</button>`}</div>`).join('') || '<div class="body" style="color:var(--muted);margin-top:6px">No keys yet.</div>'}
+    <div id="key-once" style="margin-top:8px"></div>
+    <div class="actions"><button class="btn small" id="key-gen">＋ Generate API key</button></div></div>`;
+  host.querySelectorAll('[data-key-revoke]').forEach((b) => b.addEventListener('click', async () => {
+    try { await api('/api/api-keys/' + b.dataset.keyRevoke, { method: 'DELETE' }); toast('Key revoked'); loadApiKeys(id); }
+    catch (e) { toast(e.message); }
+  }));
+  const gen = $('#key-gen');
+  if (gen) gen.addEventListener('click', async () => {
+    try {
+      const r = await api('/api/employees/' + id + '/api-keys', { method: 'POST', body: JSON.stringify({ label: 'agent key' }) });
+      // Shown once, in place — the card is NOT re-rendered here, or the key
+      // would vanish before it can be copied. It appears in the key list
+      // (without its value) next time this page loads.
+      $('#key-once').innerHTML = `<div class="help" style="color:var(--red-tx);font-weight:650">Copy this key now — it is shown once and cannot be displayed again.</div><input type="text" readonly value="${esc(r.key)}" style="width:100%;box-sizing:border-box" onclick="this.select()">`;
+      gen.disabled = true; gen.textContent = 'Key generated — copy it above';
+      toast('Key generated');
+    } catch (e) { toast(e.message); }
+  });
 }
 async function loadSyncStrip(id) {
   const host = $('#sync-strip');
@@ -2093,7 +2221,7 @@ async function openTask(id) {
     }).join('') : ''}
     <div class="sect-label">Follow up</div>
     <textarea id="fu-body" rows="3" placeholder="Write more so the employee continues this task…"></textarea>
-    <div class="composer-row"><span class="charcount">Goes to ${esc(e.name || t.employee_id)} via Terry</span>
+    <div class="composer-row"><span class="charcount">Goes to ${esc(e.name || t.employee_id)} via the chief</span>
       <button class="btn primary" id="fu-send">${ICON_SEND}Submit</button></div>
     <div class="sheet-foot">
       ${!['done', 'failed', 'rejected', 'cancelled'].includes(t.status) ? `<button id="tf-done">✓ Mark done</button><button id="tf-reject">✕ Reject</button><button id="tf-cancel">Cancel task</button>` : ''}
@@ -2208,7 +2336,7 @@ async function loadIntegrations() {
     <div class="meta">${esc(i.note)}</div></div></div>`).join('');
 }
 /* ---------- accounts / connections ---------- */
-const CONN_TYPES = { muse: 'Muse', openclaw: 'OpenClaw', hermes: 'Hermes', openbot: 'OpenBot', pally: 'Pally' };
+const CONN_TYPES = { muse: 'Muse', openclaw: 'OpenClaw', hermes: 'Hermes', openbot: 'OpenBot', pally: 'Pally', 'openclaw-gateway': 'OpenClaw gateway', 'api-agent': 'API / MCP agent' };
 const CONN_PILL = { ok: 'idle', bridge: 'working', registered: 'neutral', down: 'failed' };
 let connectionsCache = [];
 const connLabel = (id) => { const c = connectionsCache.find((x) => x.id === id); return c ? c.label : id; };
@@ -2217,10 +2345,13 @@ const connSlot = (c) => { if (c.type !== 'muse' || !c.ref) return null; const m 
 // by another Muse connection are disabled and named; the server enforces the same
 // rule, so a stale cache can never double-link a slot.
 function refreshConnSlotPicker() {
-  const isMuse = $('#cn-type').value === 'muse';
+  const type = $('#cn-type').value;
+  $('#cn-gw-wrap').style.display = type === 'openclaw-gateway' ? '' : 'none';
+  $('#cn-api-wrap').style.display = type === 'api-agent' ? '' : 'none';
+  const isMuse = type === 'muse';
   $('#cn-slot-wrap').style.display = isMuse ? '' : 'none';
   if (!isMuse) return;
-  // Editing a Muse connection whose ref is a system value (the Terry bridge):
+  // Editing a Muse connection whose ref is a system value (the chief bridge):
   // the picker does not own that ref, so it stays hidden.
   const editing = connectionsCache.find((x) => x.id === cnEditId);
   if (editing && editing.ref && !connSlot(editing)) { $('#cn-slot-wrap').style.display = 'none'; return; }
@@ -2253,6 +2384,7 @@ async function loadAccounts() {
       <select id="assign-${c.id}" style="flex:1;min-width:200px;width:auto"><option value="" selected>Assign an employee…</option>${employees.map((e) => `<option value="${e.id}">${esc(e.name)}${e.connection_id ? ' — on ' + esc(connLabel(e.connection_id)) : ' — unassigned'}</option>`).join('')}</select>
       <button class="btn small" data-assign-to="${c.id}" disabled>Move here</button>
       <button class="btn small" data-conn-edit="${c.id}">Edit</button>
+      ${c.type === 'openclaw-gateway' ? `<button class="btn small" data-conn-test="${c.id}">Test</button><span class="meta" id="ctest-${c.id}"></span>` : ''}
       ${connSlot(c) ? `<a class="textlink" href="workforce://account/${connSlot(c)}">Open in app</a>` : ''}
     </div>
     ${c.employee_count === 0 ? `<div class="conn-foot"><button class="btn small danger" data-conn-del="${c.id}">Remove connection</button></div>` : ''}</div>`).join('') || '<div class="card empty">No connections yet.</div>';
@@ -2275,6 +2407,14 @@ async function loadAccounts() {
     const c = connectionsCache.find((x) => x.id === b.dataset.connEdit);
     if (c) openConnEdit(c);
   }));
+  document.querySelectorAll('[data-conn-test]').forEach((b) => b.addEventListener('click', async () => {
+    const out = document.getElementById('ctest-' + b.dataset.connTest);
+    if (out) out.textContent = 'Testing…';
+    try {
+      const r = await api('/api/connections/' + b.dataset.connTest + '/test', { method: 'POST', body: '{}' });
+      if (out) out.textContent = r.ok ? 'Gateway answered — agents: ' + (r.agents.join(', ') || 'none listed') : 'Failed: ' + (r.error || 'no answer');
+    } catch (e) { if (out) out.textContent = 'Failed: ' + e.message; }
+  }));
   document.querySelectorAll('[data-conn-del]').forEach((b) => b.addEventListener('click', async () => {
     try { await api('/api/connections/' + b.dataset.connDel, { method: 'DELETE' }); toast('Connection removed'); teamConnsCache = null; loadAccounts(); }
     catch (e) { toast(e.message); }
@@ -2287,6 +2427,7 @@ function openConnCreate() {
   $('#cn-submit').textContent = 'Add account';
   $('#cn-type').value = 'muse'; $('#cn-type').disabled = false;
   $('#cn-label').value = ''; $('#cn-note').value = ''; $('#cn-msg').textContent = '';
+  $('#cn-gw-url').value = ''; $('#cn-gw-token').value = ''; $('#cn-gw-agent').value = '';
   refreshConnSlotPicker(); $('#cn-slot').value = '';
   $('#conn-modal').classList.add('open');
 }
@@ -2296,6 +2437,9 @@ function openConnEdit(c) {
   $('#cn-submit').textContent = 'Save changes';
   $('#cn-type').value = c.type; $('#cn-type').disabled = true;
   $('#cn-label').value = c.label; $('#cn-note').value = c.note || ''; $('#cn-msg').textContent = '';
+  const cfg = c.config || {};
+  $('#cn-gw-url').value = cfg.gateway_url || ''; $('#cn-gw-agent').value = cfg.agent_id || '';
+  $('#cn-gw-token').value = ''; $('#cn-gw-token').placeholder = cfg.token_set ? 'Token saved — leave blank to keep it' : 'Bearer token from your gateway config';
   refreshConnSlotPicker();
   $('#cn-slot').value = connSlot(c) ? 'slot-' + connSlot(c) : '';
   $('#conn-modal').classList.add('open');
@@ -2313,13 +2457,24 @@ $('#cn-submit').addEventListener('click', async () => {
       const body = { label, note: $('#cn-note').value.trim() || null };
       const cur = connectionsCache.find((x) => x.id === cnEditId);
       // Send ref only when the picker owns it: a Muse connection whose current ref
-      // is a slot link or nothing. A system ref (the Terry bridge) is left untouched.
+      // is a slot link or nothing. A system ref (the chief bridge) is left untouched.
       if (cur && cur.type === 'muse' && (!cur.ref || connSlot(cur))) body.ref = $('#cn-slot').value || null;
+      if (cur && cur.type === 'openclaw-gateway') {
+        body.config = { gateway_url: $('#cn-gw-url').value.trim(), agent_id: $('#cn-gw-agent').value.trim() };
+        const tok = $('#cn-gw-token').value.trim();
+        if (tok) body.config.token = tok; // blank = keep the saved token
+      }
       await api('/api/connections/' + cnEditId, { method: 'PATCH', body: JSON.stringify(body) });
       toast('Connection saved');
     } else {
       const body = { type: $('#cn-type').value, label, note: $('#cn-note').value.trim() || null };
       if (body.type === 'muse') body.ref = $('#cn-slot').value || null;
+      if (body.type === 'openclaw-gateway') {
+        body.config = { gateway_url: $('#cn-gw-url').value.trim(), agent_id: $('#cn-gw-agent').value.trim() };
+        const tok = $('#cn-gw-token').value.trim();
+        if (tok) body.config.token = tok;
+        if (!body.config.gateway_url) { $('#cn-msg').textContent = 'Add the gateway URL — that is where your OpenClaw gateway answers.'; return; }
+      }
       const { connection } = await api('/api/connections', { method: 'POST', body: JSON.stringify(body) });
       toast('Added ' + connection.label);
     }
@@ -2384,15 +2539,13 @@ async function loadSettings() {
   const panels = {
     about: `<div class="card"><h3 style="margin:0 0 8px;font-size:16px">About</h3>
       <div class="rows">
-        <div class="rowline"><span class="k">App</span><span class="v">Workforce Manager</span></div>
-        <div class="rowline"><span class="k">Sign-in</span><span class="v">Shared with the Command App</span></div>
+        <div class="rowline"><span class="k">App</span><span class="v">Workforce</span></div>
+        <div class="rowline"><span class="k">Sign-in</span><span class="v" id="about-auth">…</span></div>
         <div class="rowline"><span class="k">Auth</span><span class="v">${esc(authItem ? authItem.detail : 'unknown')}</span></div>
-        <div class="rowline"><span class="k">Engine</span><span class="v">Up to 3 tasks at once; one per OpenClaw/Hermes employee</span></div>
-        <div class="rowline"><span class="k">Backups</span><span class="v">Nightly at 03:30, kept 14 days</span></div>
+        <div class="rowline"><span class="k">Engine</span><span class="v">Up to 3 tasks at once; one per live employee</span></div>
       </div></div>
-    <div class="card"><h3 style="margin:0 0 8px;font-size:16px">Elsewhere</h3>
-      <div class="skill-row"><span class="ic">🏠</span><div><div class="nm"><a href="#" style="color:var(--blue-tx);text-decoration:none">Command App</a></div><div class="ds">Life admin — calendar, tasks, radar</div></div></div>
-      <div class="skill-row"><span class="ic">🛰️</span><div><div class="nm"><a href="#" style="color:var(--blue-tx);text-decoration:none">Nerve</a></div><div class="ds">OpenClaw cockpit</div></div></div>
+    <div class="card"><h3 style="margin:0 0 8px;font-size:16px">Connect your agents</h3>
+      <div class="body" style="color:#4c463c;font-size:14px;line-height:1.55">Any MCP-capable agent connects to <b>${esc(location.origin)}/mcp</b> with its per-employee API key (generate one on the employee's page). The same key works for the REST API at <b>${esc(location.origin)}/api/v1</b>. OpenClaw gateways connect on the Connections page. See SETUP.md in the download for step-by-step guides.</div>
     </div>`,
     health: `<div class="card"><h3 style="margin:0 0 8px;font-size:16px">System health</h3>
       ${(h ? h.items : []).map((i) => `<div class="skill-row"><span class="health-dot" style="background:${i.live === false ? 'var(--faint)' : (i.ok ? 'var(--green-tx)' : 'var(--red-tx)')}"></span><div><div class="nm" style="font-size:14.5px">${esc(i.label)}</div><div class="ds">${esc(i.detail)}</div></div></div>`).join('') || '<div class="body" style="color:var(--muted)">Health check unavailable.</div>'}
@@ -2407,6 +2560,7 @@ async function loadSettings() {
       <button data-setpanel="approvals"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.4 2.4 4.6-5"/></svg>Approvals</button>
     </div>
     <div id="settings-panel">${panels.about}</div></div>`;
+  api('/api/setup/status').then((s) => { const el = $('#about-auth'); if (el) el.textContent = s.auth_mode === 'password' ? 'Built-in admin password (set on first run)' : (s.auth_mode === 'sso' ? 'Shared with the Command App' : 'DEV MODE — no sign-in'); }).catch(() => {});
   document.querySelectorAll('[data-setpanel]').forEach((b) => b.addEventListener('click', () => {
     document.querySelectorAll('[data-setpanel]').forEach((x) => x.classList.toggle('active', x === b));
     $('#settings-panel').innerHTML = panels[b.dataset.setpanel];
@@ -2432,7 +2586,7 @@ $('#as-submit').addEventListener('click', async () => {
 /* ---------- create employee (modal) ---------- */
 const AVATAR_CHOICES = ['🤖', '🦡', '🦊', '🐙', '🦉', '🐳', '🦄', '🐝', '🦋', '🐢', '🦩', '🐺'];
 let neAvatar = '🤖', neMode = 'create', neEditId = null;
-const REF_LABELS = { openclaw: 'Gateway agent id', hermes: 'Kanban board' };
+const REF_LABELS = { openclaw: 'Gateway agent id', gateway: 'Gateway agent id', hermes: 'Kanban board' };
 function syncRefLabel() { $('#ne-ref-label').textContent = REF_LABELS[$('#ne-backend').value] || 'Backend reference'; }
 async function fillEmpForm() {
   $('#ne-avpick').innerHTML = AVATAR_CHOICES.map((a, i) => `<button type="button" data-av="${a}" class="${a === neAvatar ? 'sel' : ''}" style="background:${TINTS[i % TINTS.length]}">${a}</button>`).join('');
@@ -2528,10 +2682,10 @@ async function loadNeedsYou() {
     html += '<div class="sect-label">Tasks that failed or are blocked — last 48 hours</div><div class="card">' + d.problem_tasks.map((t) => `<div class="task-row" data-ntask="${t.id}"><span class="task-code">${shortCode(t.id)}</span><span class="task-title">${esc(t.title)}</span>${taskPill(t)}<span class="task-when">${esc(empName(t.employee_id, t.employee_name))} · ${relTime(t.updated_at)}</span></div>`).join('') + '</div>';
   }
   if (d.chats.length) {
-    html += '<div class="sect-label">Chats waiting for Terry to catch up</div><div class="card">' + d.chats.map((c) => `<div class="task-row" data-nemp="${esc(c.employee_id)}"><span class="task-title">${esc(empName(c.employee_id, c.employee_name))}</span><span class="pill attention">${c.n} message${c.n > 1 ? 's' : ''}</span><span class="task-when">latest ${relTime(c.latest)}</span></div>`).join('') + '</div>';
+    html += '<div class="sect-label">Chats waiting for the chief to catch up</div><div class="card">' + d.chats.map((c) => `<div class="task-row" data-nemp="${esc(c.employee_id)}"><span class="task-title">${esc(empName(c.employee_id, c.employee_name))}</span><span class="pill attention">${c.n} message${c.n > 1 ? 's' : ''}</span><span class="task-when">latest ${relTime(c.latest)}</span></div>`).join('') + '</div>';
   }
   if (d.waiting.length) {
-    html += '<div class="sect-label">Waiting for Terry to pass on</div><div class="card">' + d.waiting.map((w) => {
+    html += '<div class="sect-label">Waiting for the chief to pass on</div><div class="card">' + d.waiting.map((w) => {
       const target = w.thread_id ? `data-nthread="${esc(w.thread_id)}"` : (w.task_id ? `data-ntask="${esc(w.task_id)}"` : (w.employee_id ? `data-nemp="${esc(w.employee_id)}"` : ''));
       return `<div class="task-row ny-wait" ${target}><div class="ny-main"><div class="ny-label">${esc(w.label)}</div>${w.preview ? `<div class="ny-preview">${esc(w.preview)}</div>` : ''}</div><span class="task-when">${w.employee_name ? esc(w.employee_name) + ' · ' : ''}waiting ${relTime(w.since)}</span></div>`;
     }).join('') + '</div>';
@@ -2542,7 +2696,7 @@ async function loadNeedsYou() {
       <div class="meta" style="margin-top:4px">${c.state === 'conflict' ? 'Both copies changed since the last pull.' : 'The agent\'s copy changed since the last pull.'} ${esc(c.detail || '')}</div>
       <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap"><button class="btn primary small" data-resolve="pull" data-emp="${esc(c.employee_id)}" data-file="${esc(c.filename)}">Pull — take the agent's version</button>${c.state === 'conflict' ? `<button class="btn small danger" data-resolve="force-push" data-emp="${esc(c.employee_id)}" data-file="${esc(c.filename)}">Force-push — overwrite the agent's</button>` : ''}<button class="btn small" data-viewhome data-emp="${esc(c.employee_id)}" data-file="${esc(c.filename)}">View agent's copy</button></div></div>`).join('');
   }
-  $('#needs-list').innerHTML = html || '<div class="card empty">Nothing needs you right now. Approvals, failed tasks and chats waiting on Terry will land here.</div>';
+  $('#needs-list').innerHTML = html || '<div class="card empty">Nothing needs you right now. Approvals, failed tasks and chats waiting on the chief will land here.</div>';
   document.querySelectorAll('[data-ndecide]').forEach((b) => b.addEventListener('click', async () => {
     await api(`/api/approvals/${b.dataset.aid}/decide`, { method: 'POST', body: JSON.stringify({ decision: b.dataset.ndecide }) });
     toast(b.dataset.ndecide === 'approved' ? 'Approved — released to the engine' : 'Denied');
@@ -2589,7 +2743,126 @@ async function loadHealth() {
 $('#health-refresh').addEventListener('click', loadHealth);
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
-go('team'); loadApprovals(); refreshNeedsBadge(); loadThreadNav();
+
+/* ---------- first-run setup wizard ---------- */
+const wz = { chiefId: null, backend: null, connId: null, demoMode: false };
+function wzShow(step) {
+  ['password', 'chief', 'conn', 'test'].forEach((s) => { const el = $('#wz-step-' + s); if (el) el.style.display = s === step ? '' : 'none'; });
+}
+function startWizard(status) {
+  $('#setup-wizard').classList.add('open');
+  if (status.auth_mode === 'password' && !status.admin_password_set) wzShow('password');
+  else wzShow('chief');
+}
+$('#wz-pw-go').addEventListener('click', async () => {
+  const pw = $('#wz-password').value;
+  if (pw.length < 8) { $('#wz-pw-msg').textContent = 'At least 8 characters.'; return; }
+  try { await api('/api/setup/admin', { method: 'POST', body: JSON.stringify({ password: pw }) }); wzShow('chief'); }
+  catch (e) { $('#wz-pw-msg').textContent = e.message; }
+});
+$('#wz-chief-go').addEventListener('click', async () => {
+  const name = $('#wz-chief-name').value.trim();
+  if (!name) { $('#wz-chief-msg').textContent = 'Name your chief first.'; return; }
+  const choice = $('#wz-chief-backend').value;
+  const backend = choice === 'gateway' ? 'gateway' : (choice === 'demo' ? 'demo' : 'external');
+  try {
+    const r = await api('/api/setup/chief', { method: 'POST', body: JSON.stringify({ org_name: $('#wz-org').value.trim(), chief_name: name, chief_title: $('#wz-chief-title').value.trim() || 'Chief of staff', backend }) });
+    wz.chiefId = r.chief.id; wz.backend = backend;
+    window.WF_CHIEF_ID = wz.chiefId;
+    wzShow('conn');
+    ['gateway', 'api', 'muse', 'demo'].forEach((k) => { const el = $('#wz-conn-' + k); if (el) el.style.display = 'none'; });
+    if (choice === 'gateway') $('#wz-conn-gateway').style.display = '';
+    else if (choice === 'muse') $('#wz-conn-muse').style.display = '';
+    else if (choice === 'demo') { wz.demoMode = true; $('#wz-conn-demo').style.display = ''; }
+    else {
+      $('#wz-conn-api').style.display = '';
+      $('#wz-mcp-url').value = location.origin + '/mcp';
+      const conn = await api('/api/connections', { method: 'POST', body: JSON.stringify({ type: 'api-agent', label: 'Agent API / MCP' }) });
+      wz.connId = conn.connection.id;
+      await api('/api/employees/' + wz.chiefId + '/connection', { method: 'POST', body: JSON.stringify({ connection_id: wz.connId }) });
+      const key = await api('/api/employees/' + wz.chiefId + '/api-keys', { method: 'POST', body: JSON.stringify({ label: 'setup wizard key' }) });
+      $('#wz-api-key').value = key.key;
+      $('#wz-mcp-config').textContent = '{"mcpServers":{"workforce":{"url":"' + location.origin + '/mcp","headers":{"Authorization":"Bearer ' + key.key + '"}}}}';
+    }
+  } catch (e) { $('#wz-chief-msg').textContent = e.message; }
+});
+$('#wz-gw-save').addEventListener('click', async () => {
+  const url = $('#wz-gw-url').value.trim();
+  if (!url) { $('#wz-gw-msg').textContent = 'Add the gateway URL first.'; return; }
+  try {
+    const conn = await api('/api/connections', { method: 'POST', body: JSON.stringify({ type: 'openclaw-gateway', label: 'My OpenClaw gateway', config: { gateway_url: url, token: $('#wz-gw-token').value.trim() || undefined } }) });
+    wz.connId = conn.connection.id;
+    await api('/api/employees/' + wz.chiefId + '/connection', { method: 'POST', body: JSON.stringify({ connection_id: wz.connId }) });
+    $('#wz-gw-msg').textContent = 'Saved.';
+    $('#wz-gw-test').style.display = '';
+  } catch (e) { $('#wz-gw-msg').textContent = e.message; }
+});
+$('#wz-gw-test').addEventListener('click', async () => {
+  $('#wz-gw-agents').textContent = 'Asking the gateway for its agents…';
+  try {
+    const r = await api('/api/connections/' + wz.connId + '/test', { method: 'POST', body: '{}' });
+    if (!r.ok) { $('#wz-gw-agents').textContent = 'The gateway did not answer: ' + (r.error || 'unknown error') + ' — check the URL and token, then try again. You can also continue and fix this later.'; return; }
+    $('#wz-gw-agents').textContent = 'Gateway answered. Agents on it: ' + (r.agents.join(', ') || 'none listed');
+    const sel = $('#wz-gw-agent');
+    sel.innerHTML = r.agents.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
+    sel.style.display = ''; $('#wz-gw-agent-label').style.display = ''; $('#wz-gw-pick-foot').style.display = '';
+  } catch (e) { $('#wz-gw-agents').textContent = 'Test failed: ' + e.message; }
+});
+$('#wz-gw-pick').addEventListener('click', async () => {
+  try {
+    await api('/api/employees/' + wz.chiefId, { method: 'PATCH', body: JSON.stringify({ backend_ref: $('#wz-gw-agent').value }) });
+    wzShow('test');
+  } catch (e) { $('#wz-gw-agents').textContent = e.message; }
+});
+$('#wz-api-go').addEventListener('click', () => wzShow('test'));
+$('#wz-muse-go').addEventListener('click', () => wzShow('test'));
+$('#wz-demo-go').addEventListener('click', () => wzShow('test'));
+$('#wz-test-go').addEventListener('click', async () => {
+  const title = $('#wz-test-title').value.trim() || 'Say hello';
+  try {
+    const target = wz.demoMode ? 'demo-ada' : wz.chiefId;
+    const t = await api('/api/tasks', { method: 'POST', body: JSON.stringify({ employee_id: target, title, brief: 'Setup wizard test task: ' + title + '. Reply briefly so the owner can see the round trip works.', priority: 'normal' }) });
+    const taskId = t.task ? t.task.id : t.id;
+    $('#wz-test-msg').textContent = 'Task sent — watching…';
+    let tries = 0;
+    const poll = setInterval(async () => {
+      tries++;
+      try {
+        const d = await api('/api/tasks/' + taskId);
+        const task = d.task || d;
+        $('#wz-test-result').textContent = 'Status: ' + task.status + (task.evidence ? ' — ' + String(task.evidence).slice(0, 300) : '');
+        if (['done', 'failed', 'blocked'].includes(task.status) || tries > 10) {
+          clearInterval(poll);
+          if (wz.backend === 'external' && task.status !== 'done') $('#wz-test-result').textContent += ' — still waiting: your agent picks this up next time it polls the API. That is the round trip working.';
+          $('#wz-test-msg').textContent = 'Round trip complete.';
+        }
+      } catch { if (tries > 10) clearInterval(poll); }
+    }, 2000);
+  } catch (e) { $('#wz-test-msg').textContent = e.message; }
+});
+$('#wz-finish').addEventListener('click', async () => {
+  try { await api('/api/setup/finish', { method: 'POST', body: '{}' }); } catch { /* reload regardless */ }
+  location.reload();
+});
+$('#wz-load-demo').addEventListener('click', async () => {
+  try { await api('/api/setup/demo', { method: 'POST', body: '{}' }); location.reload(); }
+  catch (e) { toast(e.message); }
+});
+$('#wz-load-example').addEventListener('click', async () => {
+  try { await api('/api/setup/example', { method: 'POST', body: '{}' }); location.reload(); }
+  catch (e) { toast(e.message); }
+});
+
+/* ---------- boot ---------- */
+(async function boot() {
+  let s = null;
+  try { s = await api('/api/setup/status'); } catch { /* fall through to the normal boot */ }
+  if (s) {
+    if (s.chief_id) window.WF_CHIEF_ID = s.chief_id;
+    if (s.needs_setup) { startWizard(s); return; }
+  }
+  go('team'); loadApprovals(); refreshNeedsBadge(); loadThreadNav();
+})();
 </script>
 </body>
 </html>
