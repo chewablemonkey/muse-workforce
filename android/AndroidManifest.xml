@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.workforce"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk
+        android:minSdkVersion="26"
+        android:targetSdkVersion="34" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:name=".WorkforceApplication"
+        android:label="Workforce"
+        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+
+        <!-- Dashboard: the app's launcher entry point and, since v0.6,
+             effectively the whole app — a full-screen WebView onto the
+             Workforce web app that intercepts workforce:// links to open
+             the native account screens. Runs in its OWN process (:dash);
+             WorkforceApplication sets the WebView data directory suffix "dash"
+             there, so the dashboard's cookies (the Workforce app's SSO
+             session) are isolated from every Muse account profile.
+             Never creates a WebView in the main process. -->
+        <activity
+            android:name=".DashboardActivity"
+            android:exported="true"
+            android:process=":dash"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Accounts tab: the account picker (main process). Never
+             creates a WebView, so the main process's default WebView data
+             directory belongs to Account 1 alone. -->
+        <activity
+            android:name=".LauncherActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- Account 1: MAIN process, default WebView data directory — the
+             same directory v0.1 used, so an existing v0.1/v0.2 sign-in
+             carries over. Used by this account alone. -->
+        <activity
+            android:name=".Account1Activity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- Accounts 2-4: one process each; WorkforceApplication sets the
+             matching WebView data-directory suffix (:acctN -> "acctN")
+             before any WebView is created in that process. -->
+        <activity
+            android:name=".Account2Activity"
+            android:exported="false"
+            android:process=":acct2"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
+            android:name=".Account3Activity"
+            android:exported="false"
+            android:process=":acct3"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
+            android:name=".Account4Activity"
+            android:exported="false"
+            android:process=":acct4"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+    </application>
+
+</manifest>
