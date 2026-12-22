@@ -17,7 +17,7 @@ const HOST = process.env.HOST || '127.0.0.1';
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
 const OUTBOX_DIR = process.env.OUTBOX_DIR || path.join(ROOT, 'outbox');
 const EMP_DIR = process.env.EMPLOYEES_DIR || path.join(ROOT, 'employees');
-const AUTH_MODE = process.env.AUTH_MODE || 'dev'; // 'dev' = local only. 'sso' = production shared Command App sign-in.
+const AUTH_MODE = process.env.AUTH_MODE || 'password'; // 'password' (default) = built-in admin password + own sessions, set on first run. 'sso' = shared Command App sign-in. 'dev' = NO sign-in at all — local development only; never expose a dev-mode instance to a network.
 // SSO: the Command App's sign-in cookie (cmd_session, host-wide, Path=/) is verified read-only
 // against the Command App's own sessions table. No new credential. Fails closed.
 const CMD_SESSIONS_DB = process.env.CMD_SESSIONS_DB || '';
@@ -117,7 +117,32 @@ CREATE TABLE IF NOT EXISTS app_flags (
   key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL
 );
 `);
-
+// ---- public edition: settings, own sessions, agent API keys, agent inbox ----
+// app_settings holds first-run state (org name, chief employee id, setup
+// completion, the admin password hash). wf_sessions is this app's own session
+// table for AUTH_MODE=password (id stored sha256-hashed, like the SSO mode).
+// api_keys authenticates agents on /api/v1 and /mcp: the raw key is shown
+// once at creation; only its sha256 is stored. agent_inbox queues team-chat
+// deliveries for API/MCP agents, who poll instead of receiving relay files.
+db.exec(`
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS wf_sessions (
+  id_hash TEXT PRIMARY KEY, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY, employee_id TEXT NOT NULL, connection_id TEXT,
+  key_hash TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, last_used_at TEXT, revoked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS agent_inbox (
+  id TEXT PRIMARY KEY, employee_id TEXT NOT NULL, thread_id TEXT,
+  main_message_id TEXT, body TEXT NOT NULL, context TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, delivered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agent_inbox_emp ON agent_inbox(employee_id, delivered_at);
+`);
 {
   const tcols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
   const tadd = (name, ddl) => { if (!tcols.includes(name)) db.exec(`ALTER TABLE tasks ADD COLUMN ${ddl}`); };
@@ -154,6 +179,10 @@ CREATE TABLE IF NOT EXISTS connections (
   ref TEXT, note TEXT, created_at TEXT NOT NULL
 );
 `);
+{ // public edition: per-connection JSON config (gateway URL/token, etc.)
+  const ccols = db.prepare('PRAGMA table_info(connections)').all().map((c) => c.name);
+  if (!ccols.includes('config')) db.exec('ALTER TABLE connections ADD COLUMN config TEXT');
+}
 // ---- team chat: one main thread + group threads (SW v21) ----
 // Owner writes once; @mentions route the message. Addressed-only delivery: a
 // message is only ever delivered to the agents it addresses (@name / @all /
@@ -267,12 +296,26 @@ const CONN_SEED = [
 // its backend. The old shared bucket connections (conn-openclaw, conn-hermes,
 // conn-openbot, conn-pally as a bucket) are retired — see
 // scripts/migrate-per-bot-connections.js for the production migration.
-const CONN_TYPE_BY_BACKEND = { terry: 'muse', openclaw: 'openclaw', hermes: 'hermes', openbot: 'openbot', pally: 'pally' };
+const CONN_TYPE_BY_BACKEND = { terry: 'muse', openclaw: 'openclaw', gateway: 'openclaw-gateway', hermes: 'hermes', openbot: 'openbot', pally: 'pally', external: 'api-agent', demo: 'api-agent' };
 const ownConnId = (empId) => `conn-${empId}`;
 
 function audit(actor, action, detail) {
   db.prepare('INSERT INTO audit (ts, actor, action, detail) VALUES (?,?,?,?)').run(now(), actor, action, detail || '');
 }
+
+// ---- app settings (first-run state) ----
+function getSetting(key) {
+  const r = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key);
+  return r ? r.value : null;
+}
+function setSetting(key, value) {
+  db.prepare('INSERT INTO app_settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
+}
+// The chief is the coordinating employee: unaddressed chat routes to them and
+// their context spans the whole thread. The wizard sets chief_id; 'terry' is
+// only the fallback for databases seeded with the example team.
+function chiefId() { return getSetting('chief_id') || 'terry'; }
+function orgName() { return getSetting('org_name') || 'Workforce'; }
 
 // Real one-line descriptions for the seeded capability skills (audit, 21 Dec 2026:
 // the originals were the placeholder text 'Capability of <employee>' in every row).
@@ -339,7 +382,11 @@ const SEED = [
   ['openbot-social', 'Social Media Manager', 'OpenBot specialist', '📱', 'Content calendars, drafts and engagement plans for X and Instagram. Never posts directly.', 'openbot', 'social-media-manager', ['content', 'engagement-plans'], 'restricted', 'specialists', '', 'openbot-cloud'],
   ['pally', 'Pally', 'Calls and WhatsApp fallback', '📞', 'Phone calls the owner asks for, and WhatsApp fallback route.', 'pally', 'pally', ['calls', 'whatsapp-fallback'], 'restricted', 'communications', '', 'pally'],
 ];
-{
+// Public edition: the example team is NOT seeded on a fresh install — the
+// first-run wizard builds the user's own team. It loads only when asked:
+// SEED_ON_BOOT=1, or POST /api/setup/example (the wizard's demo choice).
+const SEED_ON_BOOT = process.env.SEED_ON_BOOT === '1';
+function seedExampleTeam() {
   const ins = db.prepare(`INSERT OR IGNORE INTO employees
     (id, name, title, avatar, responsibilities, backend, backend_ref, capabilities, permission_tier, instructions, status, created_at, updated_at, department_id, handle, model, provider)
     VALUES (?,?,?,?,?,?,?,?,?,'', 'active', ?, ?, ?, ?, ?, ?)`);
@@ -359,7 +406,6 @@ const SEED = [
       insAssign.run(id, sid);
     }
   }
-}
 // Self-heal: any seeded skill still carrying the placeholder text gets its real description.
 {
   const fix = db.prepare('UPDATE skills SET description = ?, updated_at = ? WHERE id = ? AND description LIKE \'Capability of %\'');
@@ -383,6 +429,8 @@ const SEED = [
     db.prepare('UPDATE employees SET connection_id = ? WHERE id = ? AND connection_id IS NULL').run(ownConnId(id), id);
   }
 }
+} // end seedExampleTeam
+if (SEED_ON_BOOT) seedExampleTeam();
 
 // ---- employee file tree (SRS §2.4) ----
 // Truth split (one owner per file): profile.json, IDENTITY.md, TOOLS.md, AGENTS.md and MEMORY.md are
@@ -414,7 +462,7 @@ function employeeFiles(emp) {
   writeIfMissing(path.join(dir, 'USER.md'),
     `# About the owner\n\n- **Name:** The owner\n- **Timezone:** (set yours)\n- **Language:** plain UK English; lead with the answer\n- **Approvals:** consequential actions need Owner's confirmation unless a standing permission covers them\n- **Privacy:** sensitive family material stays within its fences — ask the chief of staff if unsure\n`);
   writeIfMissing(path.join(dir, 'HEARTBEAT.md'), `# Heartbeat — ${emp.name}\n\nNo routine checks defined yet.\n`);
-  writeIfMissing(path.join(dir, 'PROACTIVE_PREFERENCES.md'), `# Proactive preferences — ${emp.name}\n\nDefault: do not act proactively. Surface suggestions through Terry.\n`);
+  writeIfMissing(path.join(dir, 'PROACTIVE_PREFERENCES.md'), `# Proactive preferences — ${emp.name}\n\nDefault: do not act proactively. Surface suggestions through the chief.\n`);
 }
 function refreshAllFiles() {
   for (const emp of db.prepare('SELECT * FROM employees').all()) { try { employeeFiles(emp); } catch { /* keep startup resilient */ } }
@@ -514,7 +562,7 @@ function filteredContext(thread, emp, beforeId) {
   const lines = [];
   for (const r of rows) {
     if (r.id === beforeId) continue;
-    if (emp.id === 'terry') {
+    if (emp.id === chiefId()) {
       if (r.author_kind === 'owner') lines.push(`Owner: ${r.body}`);
       else if (r.author_kind === 'employee') { const a = getEmp(r.employee_id); lines.push(`${a ? a.name : 'Agent'}: ${r.body}`); }
       continue;
@@ -527,7 +575,7 @@ function filteredContext(thread, emp, beforeId) {
   }
   return lines.slice(-15).join('\n');
 }
-const CHAT_SCOPING = 'Only messages addressed to you are instructions for you; if the owner refers to something agreed with another agent, ask him or Terry to brief you — don\'t assume it.';
+const CHAT_SCOPING = 'Only messages addressed to you are instructions for you; if the owner refers to something agreed with another agent, ask him or the chief to brief you — don\'t assume it.';
 // Route one of Owner's thread messages: OpenClaw members get a direct gateway
 // turn on their existing per-employee chat session; everyone else (OpenBot,
 // Hermes, Pally, Terry) gets a relay file in the outbox with the filtered
@@ -538,8 +586,8 @@ async function routeThreadMessage(thread, ownerMsg, text) {
   const res = resolveMentions(text, members);
   let targets = res.all ? members.slice() : res.to;
   if (!targets.length) {
-    const terry = members.find((m) => m.id === 'terry');
-    if (terry) targets = [terry];
+    const chief = members.find((m) => m.id === chiefId());
+    if (chief) targets = [chief];
   }
   db.prepare('UPDATE main_messages SET mentions = ? WHERE id = ?')
     .run(JSON.stringify({ to: targets.map((e) => e.id), all: res.all }), ownerMsg.id);
@@ -558,10 +606,35 @@ async function routeThreadMessage(thread, ownerMsg, text) {
         routed[i].mode = 'direct';
       } catch (e) {
         const err = String(e.message).slice(0, 200);
-        insertMainMessage(thread.id, 'system', emp.id, `Couldn't reach ${emp.name} on their direct line just now — your message is saved here and Terry can relay it.`, null, err);
+        insertMainMessage(thread.id, 'system', emp.id, `Couldn't reach ${emp.name} on their direct line just now — your message is saved here and your chief can relay it.`, null, err);
         audit('engine', 'mainchat.direct-failed', `${thread.id} ${emp.id}: ${err}`);
         routed[i].mode = 'failed'; routed[i].error = err;
       }
+    } else if (emp.backend === 'gateway') {
+      try {
+        const conn = empConnection(emp);
+        if (!conn || conn.type !== 'openclaw-gateway') throw new Error('employee is not linked to an OpenClaw gateway connection');
+        const ctx = filteredContext(thread, emp, ownerMsg.id);
+        const reply = await gatewayChatTurnHttp(conn, gatewayAgentFor(emp), `workforce-chat-${emp.id}`,
+          `You are ${emp.name} (${emp.title}). The owner is talking to you in the Workforce app team chat, not setting a task. ${room} Reply conversationally and briefly, in character. If he asks for consequential action (sending, spending, deleting), say it needs the usual approval and offer to set it up as a task. ${CHAT_SCOPING}${ctx ? `\n\nRecent conversation addressed to you or everyone:\n${ctx}` : ''}\n\nOwner: ${text}`, 180000);
+        insertMainMessage(thread.id, 'employee', emp.id, String(reply));
+        audit(emp.id, 'mainchat.reply', `${thread.id} gateway reply`);
+        routed[i].mode = 'direct';
+      } catch (e) {
+        const err = String(e.message).slice(0, 200);
+        insertMainMessage(thread.id, 'system', emp.id, `Couldn't reach ${emp.name} on their gateway just now — your message is saved here and can be relayed.`, null, err);
+        audit('engine', 'mainchat.direct-failed', `${thread.id} ${emp.id}: ${err}`);
+        routed[i].mode = 'failed'; routed[i].error = err;
+      }
+    } else if (emp.backend === 'demo') {
+      await new Promise((r) => setTimeout(r, 700));
+      insertMainMessage(thread.id, 'employee', emp.id, DEMO_CHAT_REPLIES[demoChatIdx++ % DEMO_CHAT_REPLIES.length](emp.name));
+      audit(emp.id, 'mainchat.reply', `${thread.id} demo reply`);
+      routed[i].mode = 'demo';
+    } else if (emp.backend === 'external') {
+      const ctx = filteredContext(thread, emp, ownerMsg.id);
+      deliverToAgentInbox(emp, thread, ownerMsg.id, text, ctx);
+      routed[i].mode = 'api';
     } else {
       const uuid = crypto.randomUUID();
       const ctx = filteredContext(thread, emp, ownerMsg.id);
@@ -596,6 +669,14 @@ function parseCookies(req) {
 let cmdDb = null;
 function currentSession(req) {
   if (AUTH_MODE === 'dev') return true;
+  if (AUTH_MODE === 'password') {
+    try {
+      const sid = parseCookies(req).wf_session;
+      if (!sid) return false;
+      const row = db.prepare('SELECT expires_at FROM wf_sessions WHERE id_hash = ?').get(sha256(sid));
+      return !!(row && row.expires_at > Date.now());
+    } catch { return false; }
+  }
   try {
     const sid = parseCookies(req).cmd_session;
     if (!sid) return false;
@@ -603,6 +684,27 @@ function currentSession(req) {
     const row = cmdDb.prepare('SELECT expires_at FROM sessions WHERE id_hash = ?').get(sha256(sid));
     return !!(row && row.expires_at > Date.now());
   } catch { return false; }
+}
+// ---- built-in password auth (AUTH_MODE=password, the default) ----
+const WF_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  return `${salt.toString('hex')}:${crypto.scryptSync(String(pw), salt, 64).toString('hex')}`;
+}
+function verifyPassword(pw, stored) {
+  try {
+    const [s, h] = String(stored || '').split(':');
+    if (!s || !h) return false;
+    const calc = crypto.scryptSync(String(pw), Buffer.from(s, 'hex'), 64);
+    const exp = Buffer.from(h, 'hex');
+    return calc.length === exp.length && crypto.timingSafeEqual(calc, exp);
+  } catch { return false; }
+}
+function mintWfSession(res) {
+  const sid = crypto.randomBytes(32).toString('hex');
+  const t = Date.now();
+  db.prepare('INSERT INTO wf_sessions (id_hash, created_at, expires_at) VALUES (?,?,?)').run(sha256(sid), t, t + WF_SESSION_TTL_MS);
+  res.setHeader('Set-Cookie', `wf_session=${sid}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${Math.floor(WF_SESSION_TTL_MS / 1000)}`);
 }
 // Pairing sign-in: a successful /pair mints a session in the Command App's own
 // sessions table, indistinguishable from one the Command App mints itself:
@@ -626,19 +728,33 @@ function readRawBody(req) {
     req.on('error', reject);
   });
 }
-const LOGIN_HTML = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Workforce Manager — sign in</title>
-<style>body{background:#f6f3ec;color:#1d1a15;font-family:system-ui,sans-serif;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}.card{background:#fffefa;border-radius:20px;box-shadow:0 1px 2px rgba(74,63,35,.05),0 10px 30px rgba(74,63,35,.08);padding:26px;max-width:340px;margin:16px}a.btn{display:block;background:#171512;color:#fff;text-align:center;padding:13px;border-radius:99px;font-weight:650;text-decoration:none;margin-top:14px;font-size:15px}a.btn.soft{background:#fffefa;color:#1d1a15;box-shadow:0 1px 2px rgba(74,63,35,.08),0 3px 10px rgba(74,63,35,.06)}button.btn{display:block;width:100%;background:#171512;color:#fff;text-align:center;padding:13px;border-radius:99px;font-weight:650;border:0;font-size:15px;font-family:inherit;cursor:pointer;margin-top:10px}input.code{display:block;width:100%;box-sizing:border-box;padding:13px;border:1px solid #ddd5c2;border-radius:12px;font-size:18px;font-family:inherit;text-align:center;letter-spacing:5px;background:#fff;color:#1d1a15}p{color:#8d8577;font-size:14px;line-height:1.5}p.err{color:#b3261e}</style></head>
-<body><div class="card"><h1 style="font-size:20px;margin:0 0 6px">🦡 Workforce Manager</h1>
+const LOGIN_CSS = `body{background:#f6f3ec;color:#1d1a15;font-family:system-ui,sans-serif;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}.card{background:#fffefa;border-radius:20px;box-shadow:0 1px 2px rgba(74,63,35,.05),0 10px 30px rgba(74,63,35,.08);padding:26px;max-width:340px;margin:16px}a.btn{display:block;background:#171512;color:#fff;text-align:center;padding:13px;border-radius:99px;font-weight:650;text-decoration:none;margin-top:14px;font-size:15px}a.btn.soft{background:#fffefa;color:#1d1a15;box-shadow:0 1px 2px rgba(74,63,35,.08),0 3px 10px rgba(74,63,35,.06)}button.btn{display:block;width:100%;background:#171512;color:#fff;text-align:center;padding:13px;border-radius:99px;font-weight:650;border:0;font-size:15px;font-family:inherit;cursor:pointer;margin-top:10px}input.code{display:block;width:100%;box-sizing:border-box;padding:13px;border:1px solid #ddd5c2;border-radius:12px;font-size:18px;font-family:inherit;text-align:center;letter-spacing:5px;background:#fff;color:#1d1a15}input.pw{display:block;width:100%;box-sizing:border-box;padding:13px;border:1px solid #ddd5c2;border-radius:12px;font-size:16px;font-family:inherit;background:#fff;color:#1d1a15}p{color:#8d8577;font-size:14px;line-height:1.5}p.err{color:#b3261e}`;
+function loginHtml(err) {
+  const head = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Workforce — sign in</title><style>${LOGIN_CSS}</style></head><body>`;
+  if (AUTH_MODE === 'password') {
+    const firstRun = !getSetting('admin_password_hash');
+    return `${head}<div class="card"><h1 style="font-size:20px;margin:0 0 6px">🏢 Workforce</h1>
+${err === 'bad' ? '<p class="err">That password didn\'t match — try again.</p>' : ''}
+${err === 'short' ? '<p class="err">Use at least 8 characters for the admin password.</p>' : ''}
+<p>${firstRun ? 'First run: choose the admin password for this Workforce. You will use it to sign in from any of your devices.' : 'Sign in with the admin password for this Workforce.'}</p>
+<form method="POST" action="/login">
+<input class="pw" name="password" type="password" autocomplete="${firstRun ? 'new-password' : 'current-password'}" placeholder="Admin password" required>
+<button class="btn" type="submit">${firstRun ? 'Set password &amp; continue' : 'Sign in'}</button>
+</form>
+</div></body></html>`;
+  }
+  // sso mode: sign-in is shared with the companion Command App deployment.
+  return `${head}<div class="card"><h1 style="font-size:20px;margin:0 0 6px">🏢 Workforce</h1>
 <p>Sign-in is shared with the Command App. Sign in there once, then come back — this app will open straight away.</p>
-<a class="btn" href="https://your-server.example.com/login">Sign in via the Command App</a>
 <a class="btn soft" href="/">I'm signed in — continue</a>
-<!--PAIR_ERROR-->
+${err === 'pair' ? '<p class="err">That code didn\'t work — it may be wrong, expired or already used. Ask for a fresh one.</p>' : ''}
 <form method="POST" action="/pair">
-<p style="margin-top:18px">Signing in on the Android app? Terry can give you a one-time pairing code instead — type it here:</p>
+<p style="margin-top:18px">Signing in on the Android app? A one-time pairing code works instead — type it here:</p>
 <input class="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="6-digit code" required>
 <button class="btn" type="submit">Pair with code</button>
 </form>
 </div></body></html>`;
+}
 
 // ---- health checks (real, timestamped) ----
 function run(cmd, args, timeoutMs) {
@@ -649,8 +765,23 @@ function run(cmd, args, timeoutMs) {
 async function health() {
   const checked_at = now();
   const items = [];
+  // A local OpenClaw gateway on the same host (the classic single-box setup):
+  // probed so the Connections page can show it, harmless when absent.
   const gw = await run('curl', ['-s', '--max-time', '4', 'http://127.0.0.1:18789/healthz']);
-  items.push({ id: 'openclaw-gateway', label: 'OpenClaw Gateway', ok: !!(gw && gw.includes('"ok":true')), detail: gw ? 'live' : 'unreachable from this host', checked_at });
+  items.push({ id: 'openclaw-gateway', label: 'Local OpenClaw gateway', ok: !!(gw && gw.includes('"ok":true')), detail: gw ? 'live' : 'no local gateway answering on this host', checked_at });
+  // Every configured remote gateway connection gets its own live probe.
+  for (const c of db.prepare("SELECT * FROM connections WHERE type = 'openclaw-gateway'").all()) {
+    const cfg = connConfig(c);
+    let ok = false; let detail = 'no gateway URL configured';
+    if (cfg.gateway_url) {
+      try { await gatewayHttpJson(c, '/healthz', { timeoutMs: 4000 }); ok = true; detail = 'live'; }
+      catch (e1) {
+        try { await gatewayListAgents(c); ok = true; detail = 'live (agent list answered)'; }
+        catch { detail = String(e1.message || e1).slice(0, 160); }
+      }
+    }
+    items.push({ id: `gw-${c.id}`, label: `OpenClaw gateway — ${c.label}`, ok, detail, checked_at });
+  }
   const hermes = await run('docker', ['ps', '--filter', 'name=hermes', '--format', '{{.Status}}']);
   items.push({ id: 'hermes', label: 'Hermes container', ok: !!(hermes && hermes.toLowerCase().includes('up')), detail: hermes ? hermes.trim() : 'docker not reachable from this host', checked_at });
   const df = await run('df', ['-P', '/']);
@@ -661,7 +792,8 @@ async function health() {
   try { db.prepare('SELECT 1').get(); } catch { dbOk = false; }
   items.push({ id: 'workforce-db', label: 'Workforce database', ok: dbOk, detail: dbOk ? 'ok' : 'error', checked_at });
   items.push({ id: 'workforce-api', label: 'Workforce API', ok: true, detail: `auth mode: ${AUTH_MODE}`, checked_at });
-  items.push({ id: 'muse', label: 'Muse / Terry', ok: true, live: false, detail: 'Bridge route via Terry — not live-checked from this app', checked_at });
+  const keyCount = db.prepare('SELECT COUNT(*) AS n FROM api_keys WHERE revoked = 0').get().n;
+  items.push({ id: 'agent-api', label: 'Agent API / MCP', ok: true, live: false, detail: `${keyCount} active API key${keyCount === 1 ? '' : 's'} — agents connect at /api/v1 and /mcp`, checked_at });
   return { checked_at, items };
 }
 
@@ -675,12 +807,6 @@ async function opsStatus() {
   const h = await health();
   const items = [...h.items];
   const push = (id, label, ok, detail) => items.push({ id, label, ok, detail, checked_at });
-  // GOWA (WhatsApp route) is a host service, not a container: any HTTP answer means it is up.
-  const gowaCode = await run('curl', ['-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '4', 'http://127.0.0.1:3000/'], 6000);
-  if (gowaCode && gowaCode !== '000') push('gowa', 'GOWA (WhatsApp route)', true, `responding on port 3000 (HTTP ${gowaCode.trim()} — sign-in required is normal)`);
-  else push('gowa', 'GOWA (WhatsApp route)', false, 'no answer on port 3000');
-  const flm = await run('docker', ['ps', '--filter', 'name=freellmapi', '--format', '{{.Status}}']);
-  push('freellmapi', 'FreeLLMAPI container', !!(flm && flm.toLowerCase().includes('up')), flm ? flm.trim() : 'docker not reachable from this host');
   const free = await run('free', ['-m']);
   if (free) {
     const mline = free.split('\n').find((l) => l.startsWith('Mem:'));
@@ -894,7 +1020,7 @@ function syncPullRelay(emp) {
   fs.writeFileSync(path.join(OUTBOX_DIR, `sync-pull-${emp.id}.json`), JSON.stringify({
     kind: 'sync-pull', id: emp.id, employee_id: emp.id, backend: emp.backend, backend_ref: emp.backend_ref,
     files: SYNC_FILES, ts: now(),
-    note: `Workforce sync: please return the current content of your standing files (${SYNC_FILES.join(', ')} — whichever you have) so the Workforce app holds your actual memory and standing rules. Terry: write the reply to the app inbox as sync-pull-${emp.id}.json with {employee_id, files: {filename: content}, ts}.`,
+    note: `Workforce sync: please return the current content of your standing files (${SYNC_FILES.join(', ')} — whichever you have) so the Workforce app holds your actual memory and standing rules. Relay operator: write the reply to the app inbox as sync-pull-${emp.id}.json with {employee_id, files: {filename: content}, ts}.`,
   }, null, 2));
   audit('owner', 'sync.relay-pull-request', `${emp.id} — pull requested via the bridge`);
   return { mode: 'relay', status: 'requested' };
@@ -904,7 +1030,7 @@ function syncPushRelay(emp, fname, content) {
   fs.writeFileSync(path.join(OUTBOX_DIR, `sync-push-${uuid}.json`), JSON.stringify({
     kind: 'sync-push', id: uuid, employee_id: emp.id, backend: emp.backend, backend_ref: emp.backend_ref, filename: fname,
     content: String(content), ts: now(),
-    note: `Workforce sync: The owner edited ${fname} in the Workforce app, which is the hub for your standing rules. Adopt the attached content as your updated ${fname}, replacing your current copy. Terry: once the agent confirms (or Terry applies it for terry), write sync-confirm-${emp.id}.json to the app inbox with {employee_id, filename: "${fname}", applied: true/false}.`,
+    note: `Workforce sync: The owner edited ${fname} in the Workforce app, which is the hub for your standing rules. Adopt the attached content as your updated ${fname}, replacing your current copy. Once the agent confirms, write sync-confirm-${emp.id}.json to the app inbox with {employee_id, filename: "${fname}", applied: true/false}.`,
   }, null, 2));
   upsertSyncRow(emp.id, fname, { source: 'relay', state: 'push_pending', pushed_hash: syncSha(Buffer.from(String(content))), last_pushed_at: now(), detail: 'Push sent · waiting for the agent to confirm' });
   audit('owner', 'sync.relay-push', `${emp.id}/${fname} — update sent via the bridge, awaiting confirmation`);
@@ -1048,6 +1174,130 @@ function gatewayTurn(agentRef, sessionId, message, timeoutMs) {
       });
   });
 }
+
+// ---- public edition: generic connection layer ----
+// Three ways an agent connects, all configured per connection in the app —
+// nothing is hardcoded:
+//  * 'gateway' employees run on the user's OWN OpenClaw gateway, reached over
+//    its HTTP API (the OpenAI-compatible /v1/chat/completions surface, with
+//    the gateway token as a Bearer credential and the agent chosen by model
+//    name "openclaw:<agent-id>"; /v1/models lists the gateway's agents).
+//  * 'external' employees are agents that connect TO the app: they poll the
+//    REST API (/api/v1) or speak MCP (/mcp) with a per-employee API key.
+//  * 'demo' employees are fake: they answer with canned replies so a new
+//    user can feel the app before wiring anything real.
+function connConfig(conn) {
+  if (!conn || !conn.config) return {};
+  try { const c = JSON.parse(conn.config); return c && typeof c === 'object' ? c : {}; } catch { return {}; }
+}
+function empConnection(emp) {
+  return emp && emp.connection_id ? db.prepare('SELECT * FROM connections WHERE id = ?').get(emp.connection_id) || null : null;
+}
+async function gatewayHttpJson(conn, suffix, { method = 'GET', body = null, timeoutMs = 30000 } = {}) {
+  const cfg = connConfig(conn);
+  const base = String(cfg.gateway_url || '').replace(/\/+$/, '');
+  if (!base) throw new Error('this connection has no gateway URL configured');
+  let res;
+  try {
+    res = await fetch(base + suffix, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(cfg.token ? { Authorization: `Bearer ${cfg.token}` } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) { throw new Error(`gateway unreachable: ${String(e.message || e).slice(0, 200)}`); }
+  const text = await res.text();
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch { /* non-JSON body */ }
+  if (!res.ok) throw new Error(`gateway answered HTTP ${res.status}${parsed && parsed.error ? `: ${String(parsed.error.message || parsed.error).slice(0, 200)}` : ''}`);
+  return parsed;
+}
+async function gatewayListAgents(conn) {
+  const j = await gatewayHttpJson(conn, '/v1/models', { timeoutMs: 15000 });
+  const rows = (j && Array.isArray(j.data)) ? j.data : [];
+  return rows.map((m) => String(m.id || '').replace(/^openclaw\//, '')).filter(Boolean);
+}
+async function gatewayChatTurnHttp(conn, agentId, sessionId, message, timeoutMs) {
+  const j = await gatewayHttpJson(conn, '/v1/chat/completions', {
+    method: 'POST',
+    timeoutMs: timeoutMs || 180000,
+    body: { model: `openclaw:${agentId}`, messages: [{ role: 'user', content: message }], user: sessionId },
+  });
+  const content = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+  if (typeof content !== 'string' || !content.trim()) throw new Error('gateway reply carried no message content');
+  return content.slice(0, 8000);
+}
+function gatewayAgentFor(emp) {
+  const cfg = connConfig(empConnection(emp));
+  return emp.backend_ref || cfg.agent_id || 'main';
+}
+// Demo employees: canned, clearly cheerful, never pretending to be real work.
+const DEMO_TASK_RESULTS = [
+  (t) => `Done — "${t.title}" is finished. (Demo reply: I am a fake employee, so no real work happened — this is what a real agent's result looks like when it lands.)`,
+  (t) => `All wrapped up on "${t.title}". Evidence: this demo result text. Connect a real agent over the API, MCP or an OpenClaw gateway and the same flow carries real results.`,
+  (t) => `"${t.title}" — complete. Demo mode is for getting the feel of assigning, tracking and approving work; swap me for a real agent when you are ready.`,
+];
+const DEMO_CHAT_REPLIES = [
+  (name) => `Hi — ${name} here, your demo employee. I reply instantly and never do anything real. Connect a real agent and this chat becomes an actual conversation with it.`,
+  (name) => `${name} (demo) reporting in. Try assigning me a task from the Tasks view — I will "complete" it in a couple of seconds so you can see the round trip.`,
+  (name) => `Got it. In demo mode I agree with everything and deliver nothing — the real value starts when an agent with tools sits in this seat.`,
+];
+let demoTaskIdx = 0, demoChatIdx = 0;
+function dispatchDemo(task, emp) {
+  const execId = newExecution(task, emp, 'demo');
+  setTaskStatus(task, 'in_progress', 'engine', 'picked up by the demo employee');
+  setTimeout(() => {
+    const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(task.id);
+    if (!t || t.status === 'cancelled') { finishExecution(execId, 'cancelled', '', 'task cancelled'); return; }
+    const result = DEMO_TASK_RESULTS[demoTaskIdx++ % DEMO_TASK_RESULTS.length](t);
+    finishExecution(execId, 'completed', result, '');
+    db.prepare('UPDATE tasks SET evidence = ? WHERE id = ?').run(result, task.id);
+    const t2 = db.prepare('SELECT * FROM tasks WHERE id = ?').get(task.id);
+    if (t2) setTaskStatus(t2, 'done', 'demo', 'demo result returned');
+  }, 1500);
+  return true;
+}
+function dispatchApi(task, emp) {
+  // No push channel: the task waits as 'sent' with a live execution row until
+  // the agent picks it up via /api/v1 or /mcp and reports back. The running
+  // execution row is also the dispatcher's already-claimed marker.
+  newExecution(task, emp, 'api:awaiting-pickup');
+  setTaskStatus(task, 'sent', 'engine', 'waiting for the agent to pick it up via the API / MCP');
+  return true;
+}
+function dispatchGateway(task, emp) {
+  const conn = empConnection(emp);
+  if (!conn || conn.type !== 'openclaw-gateway') {
+    const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(task.id);
+    if (t) { db.prepare('UPDATE tasks SET error = ? WHERE id = ?').run('employee is not linked to an OpenClaw gateway connection', task.id); setTaskStatus(t, 'failed', 'engine', 'no gateway connection configured'); }
+    return false;
+  }
+  const agentId = gatewayAgentFor(emp);
+  const execId = newExecution(task, emp, `gateway:${agentId}`);
+  setTaskStatus(task, 'in_progress', 'engine', `dispatched to gateway agent ${agentId}`);
+  gatewayChatTurnHttp(conn, agentId, `workforce-${task.id.toLowerCase()}`, delegationText(task, emp), 600000)
+    .then((result) => {
+      const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(task.id);
+      if (!t || t.status === 'cancelled') { finishExecution(execId, 'cancelled', '', 'task cancelled'); return; }
+      finishExecution(execId, 'completed', result, '');
+      db.prepare('UPDATE tasks SET evidence = ? WHERE id = ?').run(result, task.id);
+      setTaskStatus(t, 'done', 'gateway', 'result received from the gateway');
+    })
+    .catch((e) => {
+      const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(task.id);
+      finishExecution(execId, 'failed', '', e.message);
+      if (t && t.status !== 'cancelled') { db.prepare('UPDATE tasks SET error = ? WHERE id = ?').run(String(e.message).slice(0, 500), task.id); setTaskStatus(t, 'failed', 'gateway', String(e.message).slice(0, 200)); }
+    });
+  return true;
+}
+// Team-chat delivery for API/MCP employees: the message waits in their inbox
+// until they poll /api/v1/chat/inbox (or the MCP inbox tool).
+function deliverToAgentInbox(emp, thread, mainMessageId, body, context) {
+  const id = crypto.randomUUID();
+  db.prepare('INSERT INTO agent_inbox (id, employee_id, thread_id, main_message_id, body, context, created_at) VALUES (?,?,?,?,?,?,?)')
+    .run(id, emp.id, thread ? thread.id : null, mainMessageId || null, String(body).slice(0, 8000), String(context || '').slice(0, 8000), now());
+  return id;
+}
 function dispatchOpenClaw(task, emp) {
   const execId = newExecution(task, emp, `session workforce-${task.id.toLowerCase()}`);
   setTaskStatus(task, 'in_progress', 'engine', `dispatched to OpenClaw agent ${emp.backend_ref}`);
@@ -1101,7 +1351,7 @@ function dispatchFileRouted(task, emp) {
   const fname = `task-${task.id}.json`;
   fs.writeFileSync(path.join(OUTBOX_DIR, fname), JSON.stringify({ kind: 'task', id: task.id, employee_id: emp.id, backend: emp.backend, backend_ref: emp.backend_ref, title: task.title, brief: task.brief || '', priority: task.priority, deadline: task.deadline || null, ts: now() }, null, 2));
   newExecution(task, emp, `outbox:${fname}`);
-  setTaskStatus(task, 'sent', 'engine', emp.backend === 'openbot' ? 'written for Terry to pass to the specialist (no API)' : 'written to Terry\'s bridge queue');
+  setTaskStatus(task, 'sent', 'engine', emp.backend === 'openbot' ? 'written for the chief to pass to the specialist (no API)' : 'written to the chief\'s bridge queue');
 }
 function runningCount(employeeId) {
   if (employeeId) return db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE employee_id = ? AND status = 'in_progress'").get(employeeId).n;
@@ -1282,10 +1532,13 @@ function dispatcherTick() {
       const emp = getEmp(task.employee_id);
       if (!emp || emp.status !== 'active') continue;
       if (db.prepare("SELECT id FROM executions WHERE task_id = ? AND status = 'running'").get(task.id)) continue; // already claimed — never double-dispatch
-      if ((emp.backend === 'openclaw' || emp.backend === 'hermes') && runningCount(emp.id) >= 1) continue;
+      if ((emp.backend === 'openclaw' || emp.backend === 'hermes' || emp.backend === 'gateway') && runningCount(emp.id) >= 1) continue;
       try {
         if (emp.backend === 'openclaw') dispatchOpenClaw(task, emp);
         else if (emp.backend === 'hermes') dispatchHermes(task, emp);
+        else if (emp.backend === 'gateway') dispatchGateway(task, emp);
+        else if (emp.backend === 'external') dispatchApi(task, emp);
+        else if (emp.backend === 'demo') dispatchDemo(task, emp);
         else dispatchFileRouted(task, emp);
       } catch (e) { taskEvent(task.id, 'engine', 'dispatch-error', String(e.message || e).slice(0, 200)); }
     }
@@ -1295,7 +1548,7 @@ function dispatcherTick() {
 // 'running' execution at boot is uncertain -> block for review rather than blindly re-run.
 // Hermes cards live outside this process; polling simply resumes.
 {
-  const stale = db.prepare("SELECT * FROM executions WHERE status = 'running' AND adapter = 'openclaw'").all();
+  const stale = db.prepare("SELECT * FROM executions WHERE status = 'running' AND adapter IN ('openclaw', 'gateway')").all();
   for (const ex of stale) {
     finishExecution(ex.id, 'interrupted', '', 'service restarted during execution');
     const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(ex.task_id);
@@ -1304,16 +1557,333 @@ function dispatcherTick() {
 }
 setInterval(dispatcherTick, 4000);
 
+// ---- first-run setup state ----
+function setupStatus() {
+  const empCount = db.prepare('SELECT COUNT(*) AS n FROM employees').get().n;
+  return {
+    auth_mode: AUTH_MODE,
+    admin_password_set: !!getSetting('admin_password_hash'),
+    org_name: orgName(),
+    chief_id: getSetting('chief_id'),
+    employee_count: empCount,
+    setup_complete: getSetting('setup_complete') === '1',
+    needs_setup: getSetting('setup_complete') !== '1' && empCount === 0,
+  };
+}
+// The demo team: three fake employees on the 'demo' backend. They reply with
+// canned lines and "complete" tasks in seconds — enough to feel the whole
+// app (assign, track, chat, approve) before any real agent is connected.
+const DEMO_TEAM = [
+  ['demo-ada', 'Ada', 'Researcher (demo)', '🦊', 'Demo employee — researches nothing, replies instantly. Safe to experiment on.'],
+  ['demo-bruno', 'Bruno', 'Builder (demo)', '🐙', 'Demo employee — builds nothing, completes tasks in seconds so you can see the flow.'],
+  ['demo-cleo', 'Cleo', 'Writer (demo)', '🦉', 'Demo employee — writes only canned replies. Swap in a real agent when ready.'],
+];
+function ensureDemoTeam() {
+  const ins = db.prepare(`INSERT OR IGNORE INTO employees
+    (id, name, title, avatar, responsibilities, backend, backend_ref, capabilities, permission_tier, instructions, status, created_at, updated_at, department_id, handle, model, provider)
+    VALUES (?,?,?,?,?,'demo','', '[]', 'standard', '', 'active', ?, ?, 'specialists', ?, '', '')`);
+  for (const [id, name, title, avatar, resp] of DEMO_TEAM) {
+    ins.run(id, name, title, avatar, resp, now(), now(), id);
+    const emp = getEmp(id);
+    if (emp) employeeFiles(emp);
+  }
+}
+
+// ---- agent API (REST /api/v1 + MCP /mcp) ----
+// One auth for both surfaces: a per-employee API key, sent as
+// `Authorization: Bearer <key>` (or X-API-Key). Keys are created on the
+// employee's page in the app, shown once, stored sha256-hashed.
+function agentAuth(req) {
+  const h = String(req.headers.authorization || '');
+  const key = h.startsWith('Bearer ') ? h.slice(7).trim() : String(req.headers['x-api-key'] || '').trim();
+  if (!key) return null;
+  const row = db.prepare('SELECT * FROM api_keys WHERE key_hash = ? AND revoked = 0').get(sha256(key));
+  if (!row) return null;
+  const emp = getEmp(row.employee_id);
+  if (!emp) return null;
+  db.prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?').run(now(), row.id);
+  return { keyRow: row, emp };
+}
+const agentTaskView = (t) => ({ id: t.id, employee_id: t.employee_id, title: t.title, brief: t.brief, priority: t.priority, deadline: t.deadline, status: t.status, evidence: t.evidence, error: t.error, created_at: t.created_at, updated_at: t.updated_at, completed_at: t.completed_at });
+function agentOwnTask(emp, taskId) {
+  const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(String(taskId || ''));
+  if (!t || t.employee_id !== emp.id) return null;
+  return t;
+}
+function agentSetTaskStatus(emp, taskId, body) {
+  const t = agentOwnTask(emp, taskId);
+  if (!t) throw new Error('no such task for this employee');
+  const status = String(body.status || '');
+  if (status === 'in_progress') {
+    if (!['sent', 'queued'].includes(t.status)) throw new Error(`cannot start a task in status ${t.status}`);
+    setTaskStatus(t, 'in_progress', emp.id, body.note || 'picked up by the agent');
+    return agentTaskView(db.prepare('SELECT * FROM tasks WHERE id = ?').get(t.id));
+  }
+  if (['done', 'failed', 'blocked'].includes(status)) {
+    if (['done', 'failed', 'rejected', 'cancelled'].includes(t.status)) throw new Error(`task already ${t.status}`);
+    const result = body.result !== undefined ? String(body.result) : (body.note || '');
+    const ex = db.prepare("SELECT * FROM executions WHERE task_id = ? AND status = 'running' ORDER BY started_at DESC").get(t.id);
+    if (ex) finishExecution(ex.id, status === 'done' ? 'completed' : status, result, status === 'failed' ? result : '');
+    if (status === 'done' && result) db.prepare('UPDATE tasks SET evidence = ? WHERE id = ?').run(result.slice(0, 8000), t.id);
+    if (status === 'failed') db.prepare('UPDATE tasks SET error = ? WHERE id = ?').run(result.slice(0, 500), t.id);
+    const fresh = db.prepare('SELECT * FROM tasks WHERE id = ?').get(t.id);
+    setTaskStatus(fresh, status, emp.id, status === 'done' ? 'result reported by the agent' : 'reported by the agent');
+    return agentTaskView(db.prepare('SELECT * FROM tasks WHERE id = ?').get(t.id));
+  }
+  throw new Error('status must be in_progress, done, failed or blocked');
+}
+function agentPostChat(emp, body) {
+  const text = String(body.body || '').trim();
+  if (!text) throw new Error('body required');
+  const threadId = body.thread_id ? String(body.thread_id) : null;
+  if (threadId) {
+    if (!getThread(threadId)) throw new Error('no such thread');
+    const m = insertMainMessage(threadId, 'employee', emp.id, text);
+    audit(emp.id, 'agent.chat', `posted to thread ${threadId}`);
+    return { id: m.id, thread_id: threadId };
+  }
+  const id = crypto.randomUUID();
+  db.prepare('INSERT INTO messages (id, employee_id, task_id, direction, body, created_at) VALUES (?,?,?,?,?,?)')
+    .run(id, emp.id, null, 'employee', text.slice(0, 8000), now());
+  audit(emp.id, 'agent.chat', 'posted to their own chat page');
+  return { id, thread_id: null };
+}
+// Writing a standing file as the agent: the same rules the owner's file
+// editor follows. Generated files (IDENTITY/TOOLS/AGENTS/MEMORY.md) refuse —
+// they are built from the employee record and memory records. Direct-sync
+// employees push with read-back verification; relay employees send the
+// update through the bridge; everyone else's canonical copy IS the app copy.
+function agentWriteStandingFile(emp, fname, content) {
+  if (!ALL_FILES.includes(fname)) return { ok: false, error: 'unknown file' };
+  if (!FILE_OWNED.includes(fname)) return { ok: false, error: `${fname} is generated by the app — update memory records or the employee record instead` };
+  const text = String(content || '').slice(0, 131072);
+  const src = syncSourceFor(emp);
+  const fp = path.join(empDir(emp.id), fname);
+  if (src === 'direct') {
+    fs.writeFileSync(fp, text);
+    const row = getSyncRow(emp.id, fname);
+    if (!row) {
+      upsertSyncRow(emp.id, fname, { source: 'direct', app_hash: syncSha(Buffer.from(text)), state: 'edited', detail: 'Written by the agent via the API — pull from the agent before pushing, so their current copy becomes the baseline.' });
+      return { ok: true, push: { ok: false, error: 'saved in the app; no sync baseline yet' } };
+    }
+    return { ok: true, push: syncPushDirect(emp, fname, {}) };
+  }
+  if (src === 'relay') {
+    upsertSyncRow(emp.id, fname, { source: 'relay', snapshot: text, snapshot_at: now(), app_hash: syncSha(Buffer.from(text)), state: 'reported', detail: 'Written by the agent via the API' });
+    return { ok: true, push: syncPushRelay(emp, fname, text) };
+  }
+  fs.writeFileSync(fp, text);
+  return { ok: true, push: { ok: true, mode: 'app-copy', note: 'the app copy is this agent\'s canonical copy — they read it back through the API' } };
+}
+function agentCreateMemoryRecord(emp, body) {
+  if (!body.title) throw new Error('title required');
+  const id = crypto.randomUUID();
+  const cat = ['working', 'short-term', 'long-term', 'project', 'decision', 'shared'].includes(body.category) ? body.category : 'long-term';
+  db.prepare('INSERT INTO memory_records (id, employee_id, category, title, body, source, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)')
+    .run(id, emp.id, cat, String(body.title).slice(0, 200), String(body.body || '').slice(0, 65536), 'agent-api', now(), now());
+  const sub = cat === 'long-term' ? 'long-term' : (cat === 'decision' ? 'decisions' : (cat === 'project' ? 'projects' : 'daily'));
+  fs.writeFileSync(path.join(empDir(emp.id), 'memory', sub, `${slugify(body.title) || id}.md`), `# ${body.title}\n\n${body.body || ''}\n`);
+  employeeFiles(emp);
+  return db.prepare('SELECT * FROM memory_records WHERE id = ?').get(id);
+}
+async function handleV1(req, res, u, auth) {
+  const p = u.pathname;
+  const emp = auth.emp;
+  try {
+    if (p === '/api/v1/me' && req.method === 'GET') {
+      return json(res, 200, { employee: { id: emp.id, name: emp.name, title: emp.title, handle: emp.handle || emp.id, backend: emp.backend }, org_name: orgName(), chief_id: chiefId() });
+    }
+    if (p === '/api/v1/tasks' && req.method === 'GET') {
+      const status = u.searchParams.get('status');
+      const rows = status
+        ? db.prepare('SELECT * FROM tasks WHERE employee_id = ? AND status = ? ORDER BY created_at DESC LIMIT 200').all(emp.id, status)
+        : db.prepare("SELECT * FROM tasks WHERE employee_id = ? AND status != 'needs_approval' ORDER BY created_at DESC LIMIT 200").all(emp.id);
+      return json(res, 200, { tasks: rows.map(agentTaskView) });
+    }
+    const v1Task = p.match(/^\/api\/v1\/tasks\/([A-Za-z0-9-]+)$/);
+    if (v1Task && req.method === 'GET') {
+      const t = agentOwnTask(emp, v1Task[1]);
+      if (!t) return json(res, 404, { error: 'no such task for this employee' });
+      return json(res, 200, { task: agentTaskView(t), events: db.prepare('SELECT ts, actor, event, detail FROM task_events WHERE task_id = ? ORDER BY id ASC').all(t.id) });
+    }
+    const v1Status = p.match(/^\/api\/v1\/tasks\/([A-Za-z0-9-]+)\/status$/);
+    if (v1Status && req.method === 'POST') {
+      const b = await readBody(req);
+      try { return json(res, 200, { task: agentSetTaskStatus(emp, v1Status[1], b) }); }
+      catch (e) { return json(res, 409, { error: String(e.message || e) }); }
+    }
+    const v1Progress = p.match(/^\/api\/v1\/tasks\/([A-Za-z0-9-]+)\/progress$/);
+    if (v1Progress && req.method === 'POST') {
+      const b = await readBody(req);
+      const t = agentOwnTask(emp, v1Progress[1]);
+      if (!t) return json(res, 404, { error: 'no such task for this employee' });
+      if (!b.note) return json(res, 400, { error: 'note required' });
+      taskEvent(t.id, emp.id, 'progress', String(b.note).slice(0, 1000));
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/v1/chat/inbox' && req.method === 'GET') {
+      const rows = db.prepare('SELECT * FROM agent_inbox WHERE employee_id = ? AND delivered_at IS NULL ORDER BY created_at ASC LIMIT 50').all(emp.id);
+      const upd = db.prepare('UPDATE agent_inbox SET delivered_at = ? WHERE id = ?');
+      for (const r of rows) upd.run(now(), r.id);
+      return json(res, 200, { messages: rows.map((r) => ({ id: r.id, thread_id: r.thread_id, body: r.body, context: r.context, created_at: r.created_at })) });
+    }
+    if ((p === '/api/v1/chat/reply' || p === '/api/v1/messages') && req.method === 'POST') {
+      const b = await readBody(req);
+      try { return json(res, 201, agentPostChat(emp, b)); }
+      catch (e) { return json(res, 400, { error: String(e.message || e) }); }
+    }
+    if (p === '/api/v1/memory' && req.method === 'GET') {
+      const dir = empDir(emp.id);
+      const files = ALL_FILES.map((name) => {
+        const fp = path.join(dir, name);
+        return { name, exists: fs.existsSync(fp), bytes: fs.existsSync(fp) ? fs.statSync(fp).size : 0, writable: FILE_OWNED.includes(name) };
+      });
+      const records = db.prepare('SELECT * FROM memory_records WHERE employee_id = ? ORDER BY updated_at DESC').all(emp.id);
+      return json(res, 200, { files, records });
+    }
+    const v1File = p.match(/^\/api\/v1\/memory\/files\/([A-Za-z_.-]+)$/);
+    if (v1File && req.method === 'GET') {
+      if (!ALL_FILES.includes(v1File[1])) return json(res, 400, { error: 'unknown file' });
+      const fp = path.join(empDir(emp.id), v1File[1]);
+      return json(res, 200, { name: v1File[1], content: fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '' });
+    }
+    if (v1File && req.method === 'PUT') {
+      const b = await readBody(req);
+      const r = agentWriteStandingFile(emp, v1File[1], b.content);
+      return json(res, r.ok ? 200 : 409, r);
+    }
+    if (p === '/api/v1/memory/records' && req.method === 'GET') {
+      return json(res, 200, { records: db.prepare('SELECT * FROM memory_records WHERE employee_id = ? ORDER BY updated_at DESC').all(emp.id) });
+    }
+    if (p === '/api/v1/memory/records' && req.method === 'POST') {
+      const b = await readBody(req);
+      try { return json(res, 201, { record: agentCreateMemoryRecord(emp, b) }); }
+      catch (e) { return json(res, 400, { error: String(e.message || e) }); }
+    }
+    return json(res, 404, { error: 'not found' });
+  } catch (e) {
+    return json(res, 500, { error: String(e && e.message || e) });
+  }
+}
+// ---- MCP server (hand-built, streamable HTTP, JSON-RPC 2.0) ----
+// Minimal and correct rather than complete: initialize, ping, tools/list,
+// tools/call. Stateless — no session id is required or tracked; the API key
+// on every request is the identity. The tools mirror the REST surface.
+const MCP_TOOLS = [
+  { name: 'list_my_tasks', description: 'List tasks assigned to you in the Workforce app. Optionally filter by status (queued, sent, in_progress, blocked, done, failed).', inputSchema: { type: 'object', properties: { status: { type: 'string' } } } },
+  { name: 'get_task', description: 'Fetch one of your tasks in full, with its event history.', inputSchema: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'] } },
+  { name: 'update_task_status', description: 'Move one of your tasks: in_progress when you start, done with the result as evidence, failed or blocked with the reason.', inputSchema: { type: 'object', properties: { task_id: { type: 'string' }, status: { type: 'string', enum: ['in_progress', 'done', 'failed', 'blocked'] }, result: { type: 'string' }, note: { type: 'string' } }, required: ['task_id', 'status'] } },
+  { name: 'post_message', description: 'Post a chat message. With thread_id it lands in that team-chat thread; without, on your own chat page in the app.', inputSchema: { type: 'object', properties: { body: { type: 'string' }, thread_id: { type: 'string' } }, required: ['body'] } },
+  { name: 'read_my_memory', description: 'Read your memory as held by the app. With filename, one standing file (SOUL.md, USER.md, HEARTBEAT.md, PROACTIVE_PREFERENCES.md, MEMORY.md, IDENTITY.md, AGENTS.md, TOOLS.md); without, the file list and your memory records.', inputSchema: { type: 'object', properties: { filename: { type: 'string' } } } },
+  { name: 'write_my_memory', description: 'Write memory through the app\'s sync rules: pass filename + content for a standing file (SOUL.md, USER.md, HEARTBEAT.md, PROACTIVE_PREFERENCES.md), or title + body (+ category) to add a memory record.', inputSchema: { type: 'object', properties: { filename: { type: 'string' }, content: { type: 'string' }, title: { type: 'string' }, body: { type: 'string' }, category: { type: 'string' } } } },
+  { name: 'read_my_inbox', description: 'Fetch team-chat messages addressed to you that you have not yet received (they are marked delivered by the read).', inputSchema: { type: 'object', properties: {} } },
+];
+function mcpCallTool(auth, name, args) {
+  const emp = auth.emp;
+  switch (name) {
+    case 'list_my_tasks': {
+      const rows = args.status
+        ? db.prepare('SELECT * FROM tasks WHERE employee_id = ? AND status = ? ORDER BY created_at DESC LIMIT 200').all(emp.id, String(args.status))
+        : db.prepare("SELECT * FROM tasks WHERE employee_id = ? AND status != 'needs_approval' ORDER BY created_at DESC LIMIT 200").all(emp.id);
+      return rows.map(agentTaskView);
+    }
+    case 'get_task': {
+      const t = agentOwnTask(emp, args.task_id);
+      if (!t) throw new Error('no such task for this employee');
+      return { task: agentTaskView(t), events: db.prepare('SELECT ts, actor, event, detail FROM task_events WHERE task_id = ? ORDER BY id ASC').all(t.id) };
+    }
+    case 'update_task_status': return agentSetTaskStatus(emp, args.task_id, args);
+    case 'post_message': return agentPostChat(emp, args);
+    case 'read_my_memory': {
+      if (args.filename) {
+        if (!ALL_FILES.includes(String(args.filename))) throw new Error('unknown file');
+        const fp = path.join(empDir(emp.id), String(args.filename));
+        return { name: String(args.filename), content: fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '' };
+      }
+      return {
+        files: ALL_FILES.map((n) => ({ name: n, writable: FILE_OWNED.includes(n) })),
+        records: db.prepare('SELECT id, category, title, body, updated_at FROM memory_records WHERE employee_id = ? ORDER BY updated_at DESC').all(emp.id),
+      };
+    }
+    case 'write_my_memory': {
+      if (args.filename) {
+        const r = agentWriteStandingFile(emp, String(args.filename), args.content);
+        if (!r.ok) throw new Error(r.error);
+        return r;
+      }
+      if (args.title) return { record: agentCreateMemoryRecord(emp, args) };
+      throw new Error('pass filename + content, or title + body');
+    }
+    case 'read_my_inbox': {
+      const rows = db.prepare('SELECT * FROM agent_inbox WHERE employee_id = ? AND delivered_at IS NULL ORDER BY created_at ASC LIMIT 50').all(emp.id);
+      const upd = db.prepare('UPDATE agent_inbox SET delivered_at = ? WHERE id = ?');
+      for (const r of rows) upd.run(now(), r.id);
+      return rows.map((r) => ({ id: r.id, thread_id: r.thread_id, body: r.body, context: r.context, created_at: r.created_at }));
+    }
+    default: throw new Error(`unknown tool: ${name}`);
+  }
+}
+async function handleMcp(req, res, auth) {
+  let msg;
+  try { msg = await readBody(req); } catch {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }));
+  }
+  const reply = (id, result) => { res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: id ?? null, result })); };
+  const fail = (id, code, message) => { res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: id ?? null, error: { code, message } })); };
+  if (!msg || typeof msg !== 'object') return fail(null, -32600, 'invalid request');
+  const { id, method, params } = msg;
+  if (typeof method === 'string' && method.startsWith('notifications/')) { res.writeHead(202); return res.end(); }
+  try {
+    if (method === 'initialize') return reply(id, { protocolVersion: (params && params.protocolVersion) || '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'workforce', version: '1.0.0' } });
+    if (method === 'ping') return reply(id, {});
+    if (method === 'tools/list') return reply(id, { tools: MCP_TOOLS });
+    if (method === 'tools/call') {
+      const name = params && params.name;
+      const args = (params && params.arguments) || {};
+      try {
+        const out = mcpCallTool(auth, name, args);
+        return reply(id, { content: [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 2) }] });
+      } catch (e) {
+        return reply(id, { content: [{ type: 'text', text: String(e.message || e) }], isError: true });
+      }
+    }
+    return fail(id, -32601, `method not found: ${method}`);
+  } catch (e) { return fail(id, -32603, String(e.message || e)); }
+}
+
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://localhost');
   const p = u.pathname;
   try {
     if (p === '/healthz') return json(res, 200, { ok: true, app: 'workforce-manager', auth_mode: AUTH_MODE, ts: now() });
     if (p === '/login' && req.method === 'GET') {
-      const html = u.searchParams.get('e') === 'pair'
-        ? LOGIN_HTML.replace('<!--PAIR_ERROR-->', '<p class="err">That code didn\'t work — it may be wrong, expired or already used. Ask Terry for a fresh one.</p>')
-        : LOGIN_HTML;
-      res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' }); return res.end(html);
+      res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' }); return res.end(loginHtml(u.searchParams.get('e')));
+    }
+    if (p === '/login' && req.method === 'POST' && AUTH_MODE === 'password') {
+      // First run (no password stored yet) SETS the admin password; after
+      // that this verifies it. Either way a good password mints a session.
+      const raw = await readRawBody(req);
+      const pw = new URLSearchParams(raw).get('password') || '';
+      const stored = getSetting('admin_password_hash');
+      if (!stored) {
+        if (pw.length < 8) { res.writeHead(302, { Location: '/login?e=short' }); return res.end(); }
+        setSetting('admin_password_hash', hashPassword(pw));
+        audit('owner', 'auth.password-set', 'admin password set on first run');
+        mintWfSession(res);
+        res.writeHead(302, { Location: '/' }); return res.end();
+      }
+      if (!verifyPassword(pw, stored)) { res.writeHead(302, { Location: '/login?e=bad' }); return res.end(); }
+      mintWfSession(res);
+      res.writeHead(302, { Location: '/' }); return res.end();
+    }
+    if (p === '/logout' && req.method === 'POST') {
+      try {
+        const sid = parseCookies(req).wf_session;
+        if (sid) db.prepare('DELETE FROM wf_sessions WHERE id_hash = ?').run(sha256(sid));
+      } catch { /* already gone */ }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'wf_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0' });
+      return res.end(JSON.stringify({ ok: true }));
     }
     if (p === '/pair' && req.method === 'POST') {
       // One-time pairing code -> a real Command App session (see cmdWriteDb note above).
@@ -1339,7 +1909,27 @@ const server = http.createServer(async (req, res) => {
         return res.end();
       } catch { return fail(); }
     }
-    if (AUTH_MODE === 'sso' && !currentSession(req)) {
+    // ---- setup status + agent API/MCP: reachable before the owner session
+    // gate (setup status is how the first-run wizard knows where it stands;
+    // the agent surfaces carry their own API-key auth). ----
+    if (p === '/api/setup/status' && req.method === 'GET') return json(res, 200, setupStatus());
+    if (p === '/api/setup/admin' && req.method === 'POST' && AUTH_MODE === 'password') {
+      if (getSetting('admin_password_hash')) return json(res, 409, { error: 'an admin password is already set — sign in to change it' });
+      const b = await readBody(req);
+      const pw = String(b.password || '');
+      if (pw.length < 8) return json(res, 400, { error: 'use at least 8 characters for the admin password' });
+      setSetting('admin_password_hash', hashPassword(pw));
+      audit('owner', 'auth.password-set', 'admin password set via the setup wizard');
+      mintWfSession(res);
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/mcp' || p.startsWith('/api/v1/')) {
+      const auth = agentAuth(req);
+      if (!auth) return json(res, 401, { error: 'missing or invalid API key — send Authorization: Bearer <key>' });
+      if (p === '/mcp') return await handleMcp(req, res, auth);
+      return await handleV1(req, res, u, auth);
+    }
+    if (AUTH_MODE !== 'dev' && !currentSession(req)) {
       if (p.startsWith('/api/')) return json(res, 401, { error: 'not signed in' });
       res.writeHead(302, { Location: '/login' });
       return res.end();
@@ -1347,6 +1937,78 @@ const server = http.createServer(async (req, res) => {
     if (!p.startsWith('/api/')) { if (serveStatic(req, res, p)) return; return json(res, 404, { error: 'not found' }); }
 
     if (p === '/api/health' && req.method === 'GET') return json(res, 200, await health());
+
+    // ---- first-run setup (owner side) ----
+    if (p === '/api/setup/chief' && req.method === 'POST') {
+      const b = await readBody(req);
+      const existing = getSetting('chief_id') ? getEmp(getSetting('chief_id')) : null;
+      if (existing) return json(res, 409, { error: 'a chief already exists', chief: existing });
+      const name = String(b.chief_name || '').trim();
+      if (!name) return json(res, 400, { error: 'chief_name required' });
+      if (b.org_name) setSetting('org_name', String(b.org_name).slice(0, 80));
+      const id = slugify(name) || 'chief';
+      const backends = ['external', 'gateway', 'demo', 'openclaw', 'hermes', 'openbot', 'pally', 'relay'];
+      const backend = backends.includes(b.backend) ? b.backend : 'external';
+      try {
+        db.prepare(`INSERT INTO employees (id, name, title, avatar, responsibilities, backend, backend_ref, capabilities, permission_tier, instructions, status, created_at, updated_at, department_id, handle, model, provider)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(id, name, String(b.chief_title || 'Chief of staff').slice(0, 120), '🦉',
+            'Coordinates the whole team: intake, triage, approvals and the final report to you.',
+            backend, String(b.backend_ref || ''), '[]', 'chief', '', 'active', now(), now(), 'ops', id, '', '');
+      } catch (e) { return json(res, 409, { error: `could not create the chief: ${e.message}` }); }
+      setSetting('chief_id', id);
+      const emp = getEmp(id); employeeFiles(emp);
+      audit('owner', 'setup.chief', `${name} created as chief (${backend})`);
+      return json(res, 201, { chief: emp });
+    }
+    if (p === '/api/setup/demo' && req.method === 'POST') {
+      ensureDemoTeam();
+      setSetting('setup_complete', '1');
+      audit('owner', 'setup.demo', 'demo team loaded');
+      return json(res, 200, { ok: true, employees: DEMO_TEAM.map((d) => getEmp(d[0])) });
+    }
+    if (p === '/api/setup/example' && req.method === 'POST') {
+      seedExampleTeam();
+      refreshAllFiles();
+      setSetting('chief_id', 'terry');
+      setSetting('setup_complete', '1');
+      audit('owner', 'setup.example', 'example team loaded');
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/setup/finish' && req.method === 'POST') {
+      setSetting('setup_complete', '1');
+      audit('owner', 'setup.finish', 'first-run setup completed');
+      return json(res, 200, { ok: true });
+    }
+
+    // ---- per-employee API keys (owner side) ----
+    const empKeys = p.match(/^\/api\/employees\/([A-Za-z0-9_-]+)\/api-keys$/);
+    if (empKeys && req.method === 'GET') {
+      const emp = getEmp(empKeys[1]);
+      if (!emp) return json(res, 404, { error: 'no such employee' });
+      const keys = db.prepare('SELECT id, employee_id, connection_id, label, created_at, last_used_at, revoked FROM api_keys WHERE employee_id = ? ORDER BY created_at DESC').all(emp.id);
+      return json(res, 200, { keys });
+    }
+    if (empKeys && req.method === 'POST') {
+      const emp = getEmp(empKeys[1]);
+      if (!emp) return json(res, 404, { error: 'no such employee' });
+      const b = await readBody(req);
+      const raw = 'wf_' + crypto.randomBytes(24).toString('hex');
+      const id = crypto.randomUUID();
+      const conn = empConnection(emp);
+      db.prepare('INSERT INTO api_keys (id, employee_id, connection_id, key_hash, label, created_at) VALUES (?,?,?,?,?,?)')
+        .run(id, emp.id, conn ? conn.id : null, sha256(raw), String(b.label || 'agent key').slice(0, 80), now());
+      audit('owner', 'apikey.create', `${emp.id} key ${id}`);
+      return json(res, 201, { key: raw, id, note: 'Shown once — copy it now. It is stored hashed and cannot be displayed again.' });
+    }
+    const keyDel = p.match(/^\/api\/api-keys\/([A-Za-z0-9-]+)$/);
+    if (keyDel && req.method === 'DELETE') {
+      const row = db.prepare('SELECT * FROM api_keys WHERE id = ?').get(keyDel[1]);
+      if (!row) return json(res, 404, { error: 'no such key' });
+      db.prepare('UPDATE api_keys SET revoked = 1 WHERE id = ?').run(keyDel[1]);
+      audit('owner', 'apikey.revoke', `${row.employee_id} key ${keyDel[1]}`);
+      return json(res, 200, { ok: true });
+    }
     if (p === '/api/ops' && req.method === 'GET') return json(res, 200, await opsStatus());
     if (p === '/api/departments' && req.method === 'GET') {
       const rows = db.prepare('SELECT d.*, (SELECT COUNT(*) FROM employees e WHERE e.department_id = d.id) AS members FROM departments d ORDER BY d.name').all();
@@ -1362,7 +2024,7 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req);
       const id = slugify(b.id || b.name);
       if (!id || !b.name || !b.title || !b.backend) return json(res, 400, { error: 'name, title and backend are required' });
-      if (!['terry', 'openclaw', 'hermes', 'openbot', 'pally', 'external'].includes(b.backend)) return json(res, 400, { error: 'unknown backend' });
+      if (!['terry', 'openclaw', 'hermes', 'openbot', 'pally', 'external', 'gateway', 'demo'].includes(b.backend)) return json(res, 400, { error: 'unknown backend' });
       if (getEmp(id)) return json(res, 409, { error: 'employee id already exists' });
       let connId = b.connection_id || null;
       if (connId && !db.prepare('SELECT id FROM connections WHERE id = ?').get(connId)) return json(res, 404, { error: 'no such connection' });
@@ -1474,7 +2136,7 @@ const server = http.createServer(async (req, res) => {
       const st = syncStateFor(emp);
       const labels = {
         direct: emp.backend === 'hermes' ? 'Direct — this agent\'s files live in the Hermes container on this server (/opt/data), read and written by the app itself.' : 'Direct — this agent\'s files live on this server, read and written by the app itself.',
-        relay: emp.backend === 'terry' ? 'Via Terry relay — Terry supplies his current files and applies updates himself, through the bridge.' : 'Via Terry relay — the agent reports its files through the bridge; reported content is labelled and never treated as verified.',
+        relay: emp.backend === 'terry' ? 'Via chief relay — the chief supplies their current files and applies updates themselves, through the bridge.' : 'Via chief relay — the agent reports its files through the bridge; reported content is labelled and never treated as verified.',
         none: 'No memory files on this connection — Pally is a comms service, so there is nothing to pull or push.',
       };
       return json(res, 200, { ...st, source_label: labels[st.source] || '' });
@@ -1724,7 +2386,34 @@ const server = http.createServer(async (req, res) => {
           return json(res, 201, { mode: 'direct-failed', error: String(e.message).slice(0, 200) });
         }
       }
-      // No live channel: the message is stored and written out for Terry to relay.
+      if (emp.backend === 'gateway') {
+        const conn = empConnection(emp);
+        if (!conn || conn.type !== 'openclaw-gateway') return json(res, 201, { mode: 'direct-failed', error: 'employee is not linked to an OpenClaw gateway connection' });
+        try {
+          const reply = await gatewayChatTurnHttp(conn, gatewayAgentFor(emp), `workforce-chat-${emp.id}`,
+            `You are ${emp.name} (${emp.title}). The owner is talking to you directly in the Workforce app, not setting a task. Reply conversationally and briefly, in character. If he asks for consequential action (sending, spending, deleting), say it needs the usual approval and offer to set it up as a task.\n\nOwner: ${text}`, 180000);
+          const rid = crypto.randomUUID();
+          db.prepare('INSERT INTO messages (id, employee_id, task_id, direction, body, created_at) VALUES (?,?,?,?,?,?)')
+            .run(rid, emp.id, null, 'employee', String(reply).slice(0, 8000), now());
+          audit(emp.id, 'chat.reply', 'gateway reply');
+          return json(res, 201, { mode: 'direct', reply });
+        } catch (e) {
+          return json(res, 201, { mode: 'direct-failed', error: String(e.message).slice(0, 200) });
+        }
+      }
+      if (emp.backend === 'demo') {
+        const reply = DEMO_CHAT_REPLIES[demoChatIdx++ % DEMO_CHAT_REPLIES.length](emp.name);
+        const rid = crypto.randomUUID();
+        db.prepare('INSERT INTO messages (id, employee_id, task_id, direction, body, created_at) VALUES (?,?,?,?,?,?)')
+          .run(rid, emp.id, null, 'employee', reply, now());
+        audit(emp.id, 'chat.reply', 'demo reply');
+        return json(res, 201, { mode: 'direct', reply });
+      }
+      if (emp.backend === 'external') {
+        deliverToAgentInbox(emp, null, mid, text, '');
+        return json(res, 201, { mode: 'api' });
+      }
+      // No live channel: the message is stored and written to the outbox for a relay to pass on.
       fs.writeFileSync(path.join(OUTBOX_DIR, `chat-${mid}.json`), JSON.stringify({ kind: 'chat', id: mid, employee_id: emp.id, backend: emp.backend, backend_ref: emp.backend_ref, body: text, ts: now() }, null, 2));
       return json(res, 201, { mode: 'routed' });
     }
@@ -1767,8 +2456,8 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req);
       const name = String(b.name || '').trim().slice(0, 80);
       if (!name) return json(res, 400, { error: 'name required' });
-      // Terry coordinates every group — he is always a member, selected or not.
-      const ids = [...new Set(['terry', ...(Array.isArray(b.member_ids) ? b.member_ids.map(String) : [])])];
+      // The chief coordinates every group — always a member, selected or not.
+      const ids = [...new Set([chiefId(), ...(Array.isArray(b.member_ids) ? b.member_ids.map(String) : [])])];
       const members = ids.map((id) => getEmp(id)).filter(Boolean);
       if (!members.length) return json(res, 400, { error: 'no valid members' });
       const id = crypto.randomUUID();
@@ -2035,7 +2724,7 @@ const server = http.createServer(async (req, res) => {
             item.label = `Standing-file update for ${empName || 'an employee'}`;
             item.preview = preview(meta.filename);
           } else {
-            item.label = meta.title || 'Something for Terry to pass on';
+            item.label = meta.title || 'Something for the chief to pass on';
             item.preview = preview(meta.body || meta.brief);
           }
           waiting.push(item);
@@ -2077,23 +2766,33 @@ const server = http.createServer(async (req, res) => {
           const g = byId['hermes'];
           status = g && g.ok ? { state: 'ok', label: 'Connected · Hermes board', detail: `Hermes container ${g.detail} — this bot's work runs on its own board (${c.ref || 'agent-tasks'}).` }
             : { state: 'down', label: 'Unreachable', detail: g ? g.detail : 'container check unavailable' };
+        } else if (c.type === 'openclaw-gateway') {
+          const cfg = connConfig(c);
+          status = cfg.gateway_url
+            ? { state: 'registered', label: 'Gateway configured', detail: `OpenClaw gateway at ${cfg.gateway_url.replace(/^https?:\/\//, '').split('/')[0]} — use Test on this connection to list the agents on it.` }
+            : { state: 'down', label: 'Not configured', detail: 'No gateway URL yet — edit the connection to add the gateway address and token.' };
+        } else if (c.type === 'api-agent') {
+          const n = db.prepare('SELECT COUNT(*) AS n FROM api_keys WHERE connection_id = ? AND revoked = 0').get(c.id).n;
+          status = { state: n ? 'ok' : 'registered', label: n ? `${n} API key${n > 1 ? 's' : ''} issued` : 'No API keys yet', detail: 'Agents connect to this app over /api/v1 or /mcp with a per-employee API key — issue keys from an employee page.' };
         } else if (c.type === 'muse' && c.ref === 'bridge') {
-          status = { state: 'bridge', label: 'Connected via Terry bridge', detail: 'Terry picks up chats and tasks from the bridge queue.' };
+          status = { state: 'bridge', label: 'Connected via the chief', detail: 'The chief picks up chats and tasks from the bridge queue and relays them.' };
         } else if (c.type === 'muse') {
-          status = { state: 'registered', label: 'Registered', detail: 'Session via the Android app (PoC) — not a live session yet.' };
+          status = { state: 'registered', label: 'Registered', detail: 'Session held in the Android app slot — sign in there to activate it.' };
         } else if (c.type === 'openbot') {
           status = { state: 'ok', label: 'OpenBot Cloud', detail: 'Its own connection on OpenBot Cloud — this bot lives there and takes work in its own channel.' };
         } else {
-          status = { state: 'bridge', label: 'Via Terry bridge', detail: 'Terry passes work on and brings replies back.' };
+          status = { state: 'bridge', label: 'Via the chief', detail: 'The chief passes work on and brings replies back.' };
         }
-        return { ...c, employees: emps, employee_count: emps.length, status };
+        const cfgOut = connConfig(c);
+        if (cfgOut.token) { delete cfgOut.token; cfgOut.token_set = true; }
+        return { ...c, config: cfgOut, employees: emps, employee_count: emps.length, status };
       });
       return json(res, 200, { connections: conns, checked_at: h.checked_at });
     }
     if (p === '/api/connections' && req.method === 'POST') {
       const b = await readBody(req);
       const type = String(b.type || '');
-      if (!['muse', 'openclaw', 'hermes', 'openbot', 'pally'].includes(type)) return json(res, 400, { error: 'unknown connection type' });
+      if (!['muse', 'openclaw', 'hermes', 'openbot', 'pally', 'openclaw-gateway', 'api-agent'].includes(type)) return json(res, 400, { error: 'unknown connection type' });
       const label = String(b.label || '').trim();
       if (!label) return json(res, 400, { error: 'a label is required' });
       let ref = b.ref ? String(b.ref).slice(0, 100) : null;
@@ -2104,13 +2803,38 @@ const server = http.createServer(async (req, res) => {
       } else if (ref && /^slot-[1-4]$/.test(ref)) {
         return json(res, 400, { error: 'phone slots only apply to Muse accounts' });
       }
+      let config = null;
+      if (b.config && typeof b.config === 'object') {
+        config = {};
+        if (b.config.gateway_url) {
+          const gu = String(b.config.gateway_url).trim().replace(/\/+$/, '');
+          if (!/^https?:\/\//.test(gu)) return json(res, 400, { error: 'gateway_url must start with http:// or https://' });
+          config.gateway_url = gu.slice(0, 300);
+        }
+        if (b.config.token) config.token = String(b.config.token).slice(0, 500);
+        if (b.config.agent_id) config.agent_id = String(b.config.agent_id).slice(0, 100);
+        if (!Object.keys(config).length) config = null;
+      }
       let id = 'conn-' + (slugify(label) || 'account');
       const base = id; let n = 2;
       while (db.prepare('SELECT id FROM connections WHERE id = ?').get(id)) { id = `${base}-${n++}`; }
-      db.prepare('INSERT INTO connections (id, type, label, ref, note, created_at) VALUES (?,?,?,?,?,?)')
-        .run(id, type, label, ref, b.note ? String(b.note).slice(0, 500) : null, now());
+      db.prepare('INSERT INTO connections (id, type, label, ref, note, created_at, config) VALUES (?,?,?,?,?,?,?)')
+        .run(id, type, label, ref, b.note ? String(b.note).slice(0, 500) : null, now(), config ? JSON.stringify(config) : null);
       audit('owner', 'connection.create', `${id} (${type})`);
-      return json(res, 201, { connection: db.prepare('SELECT * FROM connections WHERE id = ?').get(id) });
+      const created = db.prepare('SELECT * FROM connections WHERE id = ?').get(id);
+      const cfgOut = connConfig(created);
+      if (cfgOut.token) { delete cfgOut.token; cfgOut.token_set = true; }
+      return json(res, 201, { connection: { ...created, config: cfgOut } });
+    }
+    const connTest = p.match(/^\/api\/connections\/([a-z0-9-]+)\/test$/);
+    if (connTest && req.method === 'POST') {
+      const c = db.prepare('SELECT * FROM connections WHERE id = ?').get(connTest[1]);
+      if (!c) return json(res, 404, { error: 'no such connection' });
+      if (c.type !== 'openclaw-gateway') return json(res, 400, { error: 'live testing is only available for OpenClaw gateway connections' });
+      try {
+        const agents = await gatewayListAgents(c);
+        return json(res, 200, { ok: true, agents });
+      } catch (e) { return json(res, 200, { ok: false, error: String(e.message).slice(0, 300) }); }
     }
     const connMatch = p.match(/^\/api\/connections\/([a-z0-9-]+)$/);
     if (connMatch && req.method === 'PATCH') {
@@ -2126,11 +2850,25 @@ const server = http.createServer(async (req, res) => {
         if (s.error) return json(res, s.status, { error: s.error });
         sets.push('ref = ?'); vals.push(s.ref);
       }
+      if (b.config !== undefined && b.config !== null && typeof b.config === 'object') {
+        const merged = { ...connConfig(c) };
+        if (b.config.gateway_url !== undefined) {
+          const gu = String(b.config.gateway_url || '').trim().replace(/\/+$/, '');
+          if (gu && !/^https?:\/\//.test(gu)) return json(res, 400, { error: 'gateway_url must start with http:// or https://' });
+          if (gu) merged.gateway_url = gu.slice(0, 300); else delete merged.gateway_url;
+        }
+        if (b.config.token !== undefined) { if (b.config.token) merged.token = String(b.config.token).slice(0, 500); else delete merged.token; }
+        if (b.config.agent_id !== undefined) { if (b.config.agent_id) merged.agent_id = String(b.config.agent_id).slice(0, 100); else delete merged.agent_id; }
+        sets.push('config = ?'); vals.push(JSON.stringify(merged));
+      }
       if (!sets.length) return json(res, 400, { error: 'nothing to update' });
       vals.push(connMatch[1]);
       db.prepare(`UPDATE connections SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
       audit('owner', 'connection.update', connMatch[1]);
-      return json(res, 200, { connection: db.prepare('SELECT * FROM connections WHERE id = ?').get(connMatch[1]) });
+      const updated = db.prepare('SELECT * FROM connections WHERE id = ?').get(connMatch[1]);
+      const cfgOut2 = connConfig(updated);
+      if (cfgOut2.token) { delete cfgOut2.token; cfgOut2.token_set = true; }
+      return json(res, 200, { connection: { ...updated, config: cfgOut2 } });
     }
     if (connMatch && req.method === 'DELETE') {
       const c = db.prepare('SELECT * FROM connections WHERE id = ?').get(connMatch[1]);
@@ -2169,14 +2907,17 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/integrations' && req.method === 'GET') {
       const h = await health();
       const byId = Object.fromEntries(h.items.map((i) => [i.id, i]));
+      const gwConns = db.prepare("SELECT * FROM connections WHERE type = 'openclaw-gateway'").all();
+      const activeKeys = db.prepare('SELECT COUNT(*) AS n FROM api_keys WHERE revoked = 0').get().n;
       const integrations = [
-        { id: 'openclaw', name: 'OpenClaw Gateway', kind: 'Execution', ok: byId['openclaw-gateway'] ? byId['openclaw-gateway'].ok : false, detail: 'Runs the main, watcher and checker agents. Tasks are sent as gateway turns.', note: byId['openclaw-gateway'] ? byId['openclaw-gateway'].detail : '' },
-        { id: 'hermes', name: 'Hermes', kind: 'Execution', ok: byId['hermes'] ? byId['hermes'].ok : false, detail: 'Kanban worker on the agent-tasks board. Cards are created by the engine; turns are driven in the usual way.', note: byId['hermes'] ? byId['hermes'].detail : '' },
-        { id: 'openbot', name: 'OpenBot Cloud specialists', kind: 'Execution', ok: !!(await run('curl', ['-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '4', 'https://my.open.bot'], 6000) || '').replace('000', ''), detail: 'Eight domain specialists on their own platform. No API exists — tasks route through Terry, who passes them on and records the outcome.', note: 'site reachability checked live' },
-        { id: 'terry', name: 'Muse / Terry bridge', kind: 'Management', ok: byId['muse'] ? byId['muse'].ok : true, detail: 'Terry manages the workforce, takes tasks routed to Muse-side employees, and returns results through the bridge.', note: byId['muse'] ? byId['muse'].detail : '' },
-        { id: 'pally', name: 'Pally', kind: 'Communications', ok: true, live: false, detail: 'Phone calls the owner asks for, and the WhatsApp fallback route. Arranged through Terry when asked — not live-checked from this app.', note: 'on request' },
-        { id: 'command-app', name: 'Command App sign-in', kind: 'Authentication', ok: true, live: AUTH_MODE === 'sso', detail: 'This app shares the Command App sign-in. No separate password exists.', note: `auth mode: ${AUTH_MODE}` },
-        { id: 'vps', name: 'Hetzner VPS', kind: 'Infrastructure', ok: byId['vps-disk'] ? byId['vps-disk'].ok : false, detail: 'The server everything runs on. Disk watched in System health.', note: byId['vps-disk'] ? byId['vps-disk'].detail : '' },
+        { id: 'agent-api', name: 'Agent REST API', kind: 'Connection', ok: true, live: false, detail: 'Any agent or script with a per-employee API key can fetch its tasks, report results, chat and sync memory at /api/v1.', note: `${activeKeys} active key${activeKeys === 1 ? '' : 's'}` },
+        { id: 'mcp', name: 'MCP server', kind: 'Connection', ok: true, live: false, detail: 'The same capabilities as MCP tools at /mcp (streamable HTTP, JSON-RPC) — any MCP-capable agent connects with this app\'s URL and its key.', note: 'tools: tasks, chat, memory' },
+        { id: 'gateways', name: 'OpenClaw gateways', kind: 'Execution', ok: gwConns.length > 0, live: false, detail: gwConns.length ? `${gwConns.length} gateway connection${gwConns.length > 1 ? 's' : ''} configured — chat and tasks route to the chosen gateway agent over its HTTP API.` : 'No gateway connections yet — add one on the Connections page with your gateway URL and token.', note: gwConns.map((c) => c.label).join(', ') },
+        { id: 'openclaw-local', name: 'Local OpenClaw (CLI)', kind: 'Execution', ok: byId['openclaw-gateway'] ? byId['openclaw-gateway'].ok : false, detail: 'Employees on the openclaw backend run through a gateway CLI on this host, if one is installed.', note: byId['openclaw-gateway'] ? byId['openclaw-gateway'].detail : '' },
+        { id: 'hermes', name: 'Hermes', kind: 'Execution', ok: byId['hermes'] ? byId['hermes'].ok : false, detail: 'Optional kanban worker for hosts that run one. Cards are created by the engine on its board.', note: byId['hermes'] ? byId['hermes'].detail : '' },
+        { id: 'android', name: 'Android app', kind: 'Client', ok: true, live: false, detail: 'The phone shell holds this dashboard and the Muse account sign-ins (slots 1–4). Set its server address on first run.', note: 'see SETUP.md' },
+        { id: 'auth', name: 'Sign-in', kind: 'Authentication', ok: true, live: AUTH_MODE !== 'dev', detail: AUTH_MODE === 'password' ? 'Built-in admin password, set on first run.' : (AUTH_MODE === 'sso' ? 'Shared sign-in with a companion Command App deployment.' : 'DEV MODE — no sign-in at all. Never expose this to a network.'), note: `auth mode: ${AUTH_MODE}` },
+        { id: 'host', name: 'This server', kind: 'Infrastructure', ok: byId['vps-disk'] ? byId['vps-disk'].ok : false, detail: 'The machine this app runs on. Disk watched in System health.', note: byId['vps-disk'] ? byId['vps-disk'].detail : '' },
       ];
       return json(res, 200, { integrations, checked_at: h.checked_at });
     }
@@ -2197,5 +2938,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`workforce-manager listening on http://${HOST}:${PORT} (auth_mode=${AUTH_MODE})`);
+  console.log(`workforce listening on http://${HOST}:${PORT} (auth_mode=${AUTH_MODE})`);
+  if (AUTH_MODE === 'dev') console.warn('WARNING: AUTH_MODE=dev — sign-in is DISABLED. Anyone who can reach this port owns the app. Use it for local development only, never on a network.');
+  if (AUTH_MODE === 'password' && !getSetting('admin_password_hash')) console.log('First run: no admin password yet — open the app and the setup wizard will ask you to set one.');
 });

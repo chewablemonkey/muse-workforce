@@ -13,10 +13,11 @@ WorkingDirectory=/opt/workforce-app
 ExecStart=/usr/bin/node /opt/workforce-app/server.js
 Environment=PORT=8791
 Environment=HOST=127.0.0.1
-# AUTH_MODE=dev is local-only sign-in for trying the app out.
-# For a shared sign-in setup use AUTH_MODE=sso and point CMD_SESSIONS_DB at
-# the sessions database of the app that owns sign-in on your server.
-Environment=AUTH_MODE=dev
+# AUTH_MODE=password (the default) uses the built-in admin password, set on
+# first run. AUTH_MODE=dev disables sign-in entirely — local development
+# only, never expose it. AUTH_MODE=sso shares sign-in with a companion
+# Command App deployment (point CMD_SESSIONS_DB at its sessions database).
+Environment=AUTH_MODE=password
 Restart=on-failure
 RestartSec=5
 
